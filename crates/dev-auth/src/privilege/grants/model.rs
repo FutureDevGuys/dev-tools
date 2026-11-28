@@ -446,7 +446,7 @@ impl Failure {
         match self {
             Self::InvalidRequest => "invalid administrator grant request",
             Self::RequiresSetup => "administrator service requires product setup",
-            Self::ApprovalRequired => "a new administrator grant requires visible native approval",
+            Self::ApprovalRequired => "a new administrator grant requires approval from a terminal; approve from a terminal, or run the script under `dev-auth privilege run --duration D -- INTERPRETER SCRIPT` started from a terminal, or pass --approval-agent session to allow the desktop approval agent",
             Self::ApprovalDenied => "native administrator approval was denied",
             Self::AuthorityDenied => {
                 "native identity or administrator policy denied this operation"
@@ -545,11 +545,62 @@ impl ControlResult {
     }
 }
 
+/// Which approval agents a new administrator grant request accepts (ADR 0145).
+/// `terminal` is the default and means only the request's own terminal agent.
+/// `session` also allows the desktop or session agent that PolicyKit finds for
+/// the caller. A workload launch does not use this choice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApprovalAgent {
+    #[default]
+    Terminal,
+    Session,
+}
+
+/// What a client tells the coordinator about the approval it can receive:
+/// the agent choice it was given and whether it started a terminal agent
+/// that serves this request. The coordinator alone turns this into
+/// PolicyKit's `AllowUserInteraction`. Neither field carries authority:
+/// PolicyKit still decides every approval, a missing or false claim only
+/// removes the prompt, and a false claim of a terminal agent is no more than
+/// the `session` choice that every caller already has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalOffer {
+    #[serde(default)]
+    pub agent: ApprovalAgent,
+    #[serde(default)]
+    pub terminal_agent: bool,
+}
+
+impl ApprovalOffer {
+    pub fn new(agent: ApprovalAgent, terminal_agent: bool) -> Self {
+        Self {
+            agent,
+            terminal_agent,
+        }
+    }
+
+    pub(super) fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether PolicyKit may prompt through an agent: for the request's own
+    /// terminal agent, or when the caller chose the session agent. An offer
+    /// of neither leaves the request unanswerable, and the coordinator ends
+    /// it with `approval_required`.
+    pub fn allows_user_interaction(&self) -> bool {
+        self.terminal_agent || self.agent == ApprovalAgent::Session
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Envelope {
     pub schema: String,
     pub request: ControlRequest,
+    #[serde(default, skip_serializing_if = "ApprovalOffer::is_default")]
+    pub approval: ApprovalOffer,
 }
 
 pub fn parse_duration(value: &str) -> Result<Duration, Failure> {

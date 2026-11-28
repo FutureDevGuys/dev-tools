@@ -37,6 +37,8 @@ pub(super) struct Requested {
     pub request: GrantRequest,
     pub executable: OsString,
     pub execution: crate::privilege::grants::Execution,
+    /// Whether PolicyKit may use an agent for this approval (ADR 0145).
+    pub interactive: bool,
 }
 
 /// The program a command grant runs: the descriptor the caller opened, the
@@ -213,6 +215,7 @@ pub(super) async fn run(
         mut request,
         executable,
         execution,
+        interactive,
     } = requested;
     drop(setup_admission(service)?);
     if streams.len() != 5 {
@@ -276,6 +279,7 @@ pub(super) async fn run(
         &format!("{id:032x}"),
         connection,
         Some(&program.disclosure(&execution)),
+        interactive,
     )
     .await;
     let mut state = service.state.lock().await;

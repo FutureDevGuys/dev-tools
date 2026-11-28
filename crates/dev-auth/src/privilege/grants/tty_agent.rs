@@ -13,12 +13,34 @@ use std::time::{Duration, Instant};
 
 pub(crate) struct TtyAgent(Child);
 
+/// What a terminal that is not in the foreground means to a request.
+#[derive(Clone, Copy)]
+enum Background {
+    /// The request fails, as workload requests always have.
+    Fails,
+    /// The process has no usable terminal (ADR 0145).
+    HasNoTerminal,
+}
+
 impl TtyAgent {
     pub(super) fn for_request() -> Result<Option<Self>, Failure> {
         if !std::io::stdin().is_terminal() {
             return Ok(None);
         }
-        Self::for_process(std::process::id())
+        Self::for_process(std::process::id(), Background::Fails)
+    }
+
+    /// The agent of a new administrator grant request (ADR 0145). It is the
+    /// same agent as `for_request` whenever the process has a usable
+    /// foreground controlling terminal. A process whose terminal is not in
+    /// the foreground has no terminal that can answer, and like a process
+    /// without terminal input it gets none, so that the request ends with
+    /// `approval_required` instead of reaching another agent.
+    pub(super) fn for_administrator_request() -> Result<Option<Self>, Failure> {
+        if !std::io::stdin().is_terminal() {
+            return Ok(None);
+        }
+        Self::for_process(std::process::id(), Background::HasNoTerminal)
     }
 
     /// Pipe-mode workloads retain their streams while their authenticated
@@ -37,12 +59,12 @@ impl TtyAgent {
         }
         let image = File::open(installed_core).map_err(|_| Failure::NativeUnavailable)?;
         validate_workload_subject(peer, &image)?;
-        let agent = Self::for_process(peer.pid)?;
+        let agent = Self::for_process(peer.pid, Background::Fails)?;
         validate_workload_subject(peer, &image)?;
         Ok(agent)
     }
 
-    fn for_process(pid: u32) -> Result<Option<Self>, Failure> {
+    fn for_process(pid: u32, background: Background) -> Result<Option<Self>, Failure> {
         let terminal = match File::options()
             .read(true)
             .write(true)
@@ -58,7 +80,10 @@ impl TtyAgent {
         if nix::unistd::tcgetpgrp(&terminal).map_err(|_| Failure::NativeUnavailable)?
             != nix::unistd::getpgrp()
         {
-            return Err(Failure::NativeUnavailable);
+            return match background {
+                Background::Fails => Err(Failure::NativeUnavailable),
+                Background::HasNoTerminal => Ok(None),
+            };
         }
         let program = std::path::Path::new("/usr/bin/pkttyagent");
         crate::setup::validate_root_owned_executable(program, "native PolicyKit terminal agent")
@@ -322,6 +347,105 @@ mod tests {
             validate_workload_subject(&peer, &image),
             Err(Failure::AuthorityDenied)
         );
+    }
+
+    /// A process on a terminal that is not in the foreground has no terminal
+    /// that can answer. An administrator request then gets no terminal agent,
+    /// so that it ends with `approval_required` (ADR 0145), while the request
+    /// of a workload launch fails exactly as it always has.
+    #[test]
+    fn a_background_terminal_gives_an_administrator_request_no_agent_and_leaves_launches_unchanged()
+    {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::process::CommandExt;
+
+        const ROLE: &str = "DEV_AUTH_TTY_AGENT_BACKGROUND_ROLE";
+        const TEST: &str = "privilege::grants::tty_agent::tests::a_background_terminal_gives_an_administrator_request_no_agent_and_leaves_launches_unchanged";
+        match std::env::var(ROLE).as_deref() {
+            // The session leader keeps the terminal's foreground group and
+            // starts the subject in a group of its own, a background group.
+            Ok("leader") => {
+                let status = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST])
+                    .env(ROLE, "subject")
+                    .process_group(0)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap();
+                std::process::exit(if status.success() { 0 } else { 1 });
+            }
+            Ok("subject") => {
+                assert!(std::io::stdin().is_terminal());
+                assert!(TtyAgent::for_administrator_request().unwrap().is_none());
+                assert_eq!(
+                    TtyAgent::for_request().err(),
+                    Some(Failure::NativeUnavailable)
+                );
+                return;
+            }
+            _ => {}
+        }
+
+        let mut master = -1;
+        let mut slave = -1;
+        // SAFETY: openpty initializes these two descriptor outputs, and every
+        // optional terminal/name pointer is null. No terminal data is captured.
+        assert_eq!(
+            unsafe {
+                nix::libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            0
+        );
+        // SAFETY: successful openpty created two new, exclusively owned FDs.
+        let (master, slave) =
+            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        for descriptor in [&master, &slave] {
+            nix::fcntl::fcntl(
+                descriptor,
+                nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
+            )
+            .unwrap();
+        }
+        let mut leader = Command::new(std::env::current_exe().unwrap());
+        leader
+            .args(["--exact", TEST])
+            .env(ROLE, "leader")
+            .stdin(Stdio::from(slave))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: only async-signal-safe calls run between fork and exec. The
+        // child becomes a session leader and takes its terminal stdin as the
+        // controlling terminal, so it is the terminal's foreground group.
+        unsafe {
+            leader.pre_exec(|| {
+                if nix::libc::setsid() < 0 || nix::libc::ioctl(0, nix::libc::TIOCSCTTY, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut leader = leader.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = leader.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = leader.kill();
+                let _ = leader.wait();
+                panic!("the background terminal subject did not finish");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success(), "{status:?}");
+        drop(master);
     }
 
     #[test]

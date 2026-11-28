@@ -88,6 +88,7 @@ impl DirectGrantCommand {
                         .default_value("administrator")
                         .value_parser(["administrator"]),
                 )
+                .arg(approval_agent())
                 .arg(
                     Arg::new("preserve-env")
                         .long("preserve-env")
@@ -99,6 +100,18 @@ impl DirectGrantCommand {
                 .arg(command_arguments().required(true)),
         }
     }
+}
+
+/// Which approval agents a new administrator grant accepts (ADR 0145). It is
+/// absent from `delegate`, which asks for no approval, and from workload
+/// launches, which keep their own agent selection.
+fn approval_agent() -> Arg {
+    Arg::new("approval-agent")
+        .long("approval-agent")
+        .value_name("AGENT")
+        .default_value("terminal")
+        .value_parser(["terminal", "session"])
+        .help("Approve in this terminal only (default), or also allow the desktop or session approval agent when this process has no terminal")
 }
 
 fn result_file() -> Arg {
@@ -181,7 +194,8 @@ pub fn specification() -> Command {
         .subcommand(
             command("request")
                 .about("Obtain one freshly approved finite grant")
-                .args(grant_arguments()),
+                .args(grant_arguments())
+                .arg(approval_agent()),
         )
         .subcommand(
             command("status")

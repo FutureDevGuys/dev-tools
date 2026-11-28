@@ -199,6 +199,21 @@ fn request(name: &str, arguments: &clap::ArgMatches) -> Result<ControlRequest, F
     Ok(request)
 }
 
+/// The approval agents the caller accepts for a new administrator grant. Only
+/// `request` and `run` define the option, and `terminal` is the default.
+fn approval_agent(arguments: &clap::ArgMatches) -> dev_auth::privilege::grants::ApprovalAgent {
+    use dev_auth::privilege::grants::ApprovalAgent;
+    match arguments
+        .try_get_one::<String>("approval-agent")
+        .ok()
+        .flatten()
+        .map(String::as_str)
+    {
+        Some("session") => ApprovalAgent::Session,
+        _ => ApprovalAgent::Terminal,
+    }
+}
+
 /// The variables a login gives a user's first process. A program that `run`
 /// starts gets these and the ones named with `--preserve-env`, so that its
 /// approval can show every variable it receives.
@@ -397,9 +412,10 @@ fn run_with_specification(arguments: Vec<OsString>, grammar: Command, name: &str
                 )
             }
         };
+        let agent = approval_agent(arguments);
         let result = match &program {
-            Some(program) => dev_auth::privilege::grants::run_program(request, program),
-            None => dev_auth::privilege::grants::control(request),
+            Some(program) => dev_auth::privilege::grants::run_program_with(request, program, agent),
+            None => dev_auth::privilege::grants::control_with(request, agent),
         };
         let code = result.exit_code();
         if let Some(destination) = destination {
@@ -421,7 +437,7 @@ fn run_with_specification(arguments: Vec<OsString>, grammar: Command, name: &str
         }
         return code;
     }
-    let result = dev_auth::privilege::grants::control(request);
+    let result = dev_auth::privilege::grants::control_with(request, approval_agent(arguments));
     output(result, json)
 }
 

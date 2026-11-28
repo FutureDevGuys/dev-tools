@@ -124,14 +124,50 @@ pub(super) fn disclosure(
     Ok(Disclosure { message, details })
 }
 
+/// PolicyKit's `CheckAuthorizationFlags`: 1 is `AllowUserInteraction`, 0 asks
+/// for no agent at all. Asking for less never widens authority. PolicyKit
+/// then answers a request that needs authentication with a challenge instead
+/// of prompting, and `approval_outcome` never turns that into a grant.
+pub(super) const fn authorization_flags(interactive: bool) -> u32 {
+    if interactive {
+        1
+    } else {
+        0
+    }
+}
+
+/// The result of one PolicyKit answer. Only `authorized` approves, and
+/// `caller_present` must still hold. An unauthorized answer to a request that
+/// did not allow interaction but needs authentication is
+/// `approval_required`, a retryable result that names no denial. Every other
+/// unauthorized answer is a denial.
+pub(super) fn approval_outcome(
+    authorized: bool,
+    challenge: bool,
+    interactive: bool,
+    caller_present: bool,
+) -> Result<(), Failure> {
+    if authorized && caller_present {
+        Ok(())
+    } else if !authorized && challenge && !interactive {
+        Err(Failure::ApprovalRequired)
+    } else {
+        Err(Failure::ApprovalDenied)
+    }
+}
+
 /// PolicyKit owns the authentication UI and all credential input. The action
 /// uses auth_admin, never an *_keep result or a product-managed password cache.
+/// `interactive` says whether PolicyKit may use an agent. A request without a
+/// request-owned terminal agent that did not opt in to the session agent asks
+/// for none (ADR 0145).
 pub(super) async fn approve(
     caller: &Caller,
     request: &GrantRequest,
     nonce: &str,
     control: &std::os::fd::OwnedFd,
     command: Option<&CommandDisclosure<'_>>,
+    interactive: bool,
 ) -> Result<(), Failure> {
     let disclosure = disclosure(caller.peer.uid, caller.peer.pid, request, command)?;
     let connection = zbus::Connection::system()
@@ -145,7 +181,7 @@ pub(super) async fn approve(
         ("unix-process", properties),
         ACTION,
         details,
-        1_u32,
+        authorization_flags(interactive),
         cancellation.as_str(),
     );
     let pending = connection.call_method(
@@ -183,14 +219,14 @@ pub(super) async fn approve(
         .body()
         .deserialize()
         .map_err(|_| Failure::ProtocolViolation)?;
-    if !authorized || !caller.still_present() {
+    let outcome = approval_outcome(authorized, challenge, interactive, caller.still_present());
+    if outcome.is_err() {
         eprintln!(
-            "dev-auth native approval not granted: authorized={} challenge={} dismissed={} caller_present={}",
-            authorized, challenge, details.contains_key("polkit.dismissed"), caller.still_present(),
+            "dev-auth native approval not granted: authorized={} challenge={} dismissed={} caller_present={} interactive={}",
+            authorized, challenge, details.contains_key("polkit.dismissed"), caller.still_present(), interactive,
         );
-        return Err(Failure::ApprovalDenied);
     }
-    Ok(())
+    outcome
 }
 
 /// The outcome of a request whose approval call to PolicyKit failed with
@@ -574,5 +610,57 @@ mod tests {
             Some("online")
         ));
         assert!(!interactive_session(None, Some("tty"), Some("active")));
+    }
+
+    /// PolicyKit's flag values and answers, from the PolicyKit D-Bus
+    /// documentation: `AllowUserInteraction` is 1, no flags is 0, and an
+    /// answer carries `is_authorized` and `is_challenge`.
+    #[test]
+    fn a_request_without_interaction_asks_policykit_for_no_agent() {
+        assert_eq!(authorization_flags(true), 1);
+        assert_eq!(authorization_flags(false), 0);
+    }
+
+    #[test]
+    fn an_answer_approves_only_when_policykit_authorized_it() {
+        // Without interaction a challenge is the retryable approval_required,
+        // never a grant and never a denial.
+        assert_eq!(
+            approval_outcome(false, true, false, true),
+            Err(Failure::ApprovalRequired)
+        );
+        // An answer that no authentication could change is a denial.
+        assert_eq!(
+            approval_outcome(false, false, false, true),
+            Err(Failure::ApprovalDenied)
+        );
+        // With interaction an unauthorized answer is the user's denial,
+        // dismissal or a failed authentication, and is never retryable.
+        for challenge in [false, true] {
+            assert_eq!(
+                approval_outcome(false, challenge, true, true),
+                Err(Failure::ApprovalDenied)
+            );
+        }
+        // Approval needs PolicyKit's authorization, whichever interaction the
+        // request had, and the caller still present.
+        for interactive in [false, true] {
+            assert_eq!(approval_outcome(true, false, interactive, true), Ok(()));
+            assert_eq!(
+                approval_outcome(true, false, interactive, false),
+                Err(Failure::ApprovalDenied)
+            );
+        }
+        // No combination of inputs approves an unauthorized answer.
+        for challenge in [false, true] {
+            for interactive in [false, true] {
+                for present in [false, true] {
+                    assert_ne!(
+                        approval_outcome(false, challenge, interactive, present),
+                        Ok(())
+                    );
+                }
+            }
+        }
     }
 }
