@@ -6,7 +6,6 @@
   - Published on 2026-11-27 as generation 31 from `6662671`, built twice byte-identically and verified anonymously. An upgrade from 0.5.5 must be planned and applied by the 0.5.6 executable, and applied outside any grant, because the apply restarts the coordinator.
   - Native acceptance of the six lifecycle edges, which ADR 0144 records as `status: proposed`.
   - Low review leftovers. The managed-sudo bridge's checks after the preflight answer (`sudo_bridge.rs`) still drop the connection during a drain instead of answering `draining`. Setup accepts only an exact 5 s `control-group` stop while startup accepts up to 5 s. Startup reads the previous-unit bound from the second `TEARDOWNS` entry; a test pins the list. The checks after approval in delegation, launch activation and the `exec` slot have no hermetic test.
-  - Two `dev-auth` tests fail identically on `main` on the development host: the managed Git clone credential test and the `grant_cli` template help test. They depend on that host's environment.
 - **Terminal approval of administrator grants** (ADR 0145, #129) is released as Dev Auth 0.5.7 (generation 32, `a041fb6`) and installed on the development host. Native acceptance there so far:
   - A session-less `systemd-run --user --pipe … privilege grant request` returned `approval_required` (exit 3) in 44 ms.
   - The journal recorded `interactive=false challenge=true` and no desktop agent activity, and no grant was issued.
