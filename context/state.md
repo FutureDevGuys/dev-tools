@@ -10,7 +10,7 @@
 - **Terminal approval of administrator grants** (ADR 0145, #129) is released as Dev Auth 0.5.7 (generation 32, `a041fb6`) and installed on the development host. Native acceptance there so far:
   - A session-less `systemd-run --user --pipe … privilege grant request` returned `approval_required` (exit 3) in 44 ms.
   - The journal recorded `interactive=false challenge=true` and no desktop agent activity, and no grant was issued.
-  - Not yet observed natively: the terminal prompt while a desktop agent runs, the `session` opt-in, and an unchanged workload launch.
+  - Also observed on 2026-11-28: with KDE's agent running, a request from a foreground terminal prompted in that terminal and logged no agent activity. `--approval-agent session` without a terminal brought back the KDE dialog and issued the grant. The 0.5.7 release itself went through an unchanged desktop-approved workload launch.
 
   The owner's cross-platform terminal approval design is a later, separate ADR and is not started.
 - **Update All 0.1.21** is published (generation 22) with the structured item reporting, the dashboard colors, the first-install fixes and the benign diagnostics (#125): yay's keyring probe (`gpg: error reading key: No public key`) and uv's missing-extra warning no longer mark a clean run as completed with issues.
