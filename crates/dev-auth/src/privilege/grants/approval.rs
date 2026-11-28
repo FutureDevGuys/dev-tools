@@ -143,10 +143,12 @@ pub(super) const fn authorization_flags(interactive: bool) -> u32 {
 /// so an unauthorized challenge means that nothing could ask, never that
 /// anyone refused: it is the retryable `approval_required`. A refusal, a
 /// dismissal or a failed authentication is not a challenge, and stays a
-/// denial.
+/// denial. An answer that says `polkit.dismissed` is a denial whatever its
+/// challenge flag says.
 pub(super) fn approval_outcome(
     authorized: bool,
     challenge: bool,
+    dismissed: bool,
     caller_present: bool,
 ) -> Result<(), Failure> {
     if authorized {
@@ -155,7 +157,7 @@ pub(super) fn approval_outcome(
         } else {
             Err(Failure::ApprovalDenied)
         }
-    } else if challenge {
+    } else if challenge && !dismissed {
         Err(Failure::ApprovalRequired)
     } else {
         Err(Failure::ApprovalDenied)
@@ -225,11 +227,12 @@ pub(super) async fn approve(
         .body()
         .deserialize()
         .map_err(|_| Failure::ProtocolViolation)?;
-    let outcome = approval_outcome(authorized, challenge, caller.still_present());
+    let dismissed = details.contains_key("polkit.dismissed");
+    let outcome = approval_outcome(authorized, challenge, dismissed, caller.still_present());
     if outcome.is_err() {
         eprintln!(
             "dev-auth native approval not granted: authorized={} challenge={} dismissed={} caller_present={} interactive={}",
-            authorized, challenge, details.contains_key("polkit.dismissed"), caller.still_present(), interactive,
+            authorized, challenge, dismissed, caller.still_present(), interactive,
         );
     }
     outcome
@@ -632,24 +635,36 @@ mod tests {
         // A challenge means no agent could ask, with or without interaction:
         // retryable, never a grant and never a denial.
         assert_eq!(
-            approval_outcome(false, true, true),
+            approval_outcome(false, true, false, true),
             Err(Failure::ApprovalRequired)
         );
+        // A dismissal is a refusal, whatever the challenge flag says.
+        for challenge in [false, true] {
+            assert_eq!(
+                approval_outcome(false, challenge, true, true),
+                Err(Failure::ApprovalDenied)
+            );
+        }
         // A refusal, a dismissal or a failed authentication is no challenge.
         assert_eq!(
-            approval_outcome(false, false, true),
+            approval_outcome(false, false, false, true),
             Err(Failure::ApprovalDenied)
         );
         // Approval needs PolicyKit's authorization and the caller present.
-        assert_eq!(approval_outcome(true, false, true), Ok(()));
+        assert_eq!(approval_outcome(true, false, false, true), Ok(()));
         assert_eq!(
-            approval_outcome(true, false, false),
+            approval_outcome(true, false, false, false),
             Err(Failure::ApprovalDenied)
         );
         // No combination of inputs approves an unauthorized answer.
         for challenge in [false, true] {
-            for present in [false, true] {
-                assert_ne!(approval_outcome(false, challenge, present), Ok(()));
+            for dismissed in [false, true] {
+                for present in [false, true] {
+                    assert_ne!(
+                        approval_outcome(false, challenge, dismissed, present),
+                        Ok(())
+                    );
+                }
             }
         }
     }

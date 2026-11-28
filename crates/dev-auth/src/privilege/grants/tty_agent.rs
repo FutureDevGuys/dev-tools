@@ -32,10 +32,12 @@ impl TtyAgent {
 
     /// The agent of a new administrator grant request (ADR 0145). It is the
     /// same agent as `for_request` whenever the process has a usable
-    /// foreground controlling terminal, whatever its standard streams are, so
-    /// a script with redirected input in an interactive terminal still gets
-    /// it. A process without such a terminal gets none, so that the request
-    /// ends with `approval_required` instead of reaching another agent.
+    /// foreground controlling terminal and at least one of its standard
+    /// streams is that terminal, so a script with redirected input in an
+    /// interactive terminal still gets it. A process without such a terminal,
+    /// or a child of a full-screen program with every stream piped, gets none,
+    /// so that the request ends with `approval_required` instead of reaching
+    /// another agent or prompting over a program that owns the terminal.
     pub(super) fn for_administrator_request() -> Result<Option<Self>, Failure> {
         Self::for_process(std::process::id(), Background::HasNoTerminal)
     }
@@ -88,7 +90,18 @@ impl TtyAgent {
             }
         };
         match nix::unistd::tcgetpgrp(&terminal) {
-            Ok(foreground) if foreground == nix::unistd::getpgrp() => Ok(Some(terminal)),
+            // An administrator request also needs one of its own standard
+            // streams on that terminal. A child of a full-screen program with
+            // all three streams piped shares the terminal's foreground group
+            // but is not the program that owns it, and a password prompt on
+            // `/dev/tty` would race that program for keystrokes.
+            Ok(foreground)
+                if foreground == nix::unistd::getpgrp()
+                    && (matches!(background, Background::Fails)
+                        || standard_stream_is_controlling_terminal()) =>
+            {
+                Ok(Some(terminal))
+            }
             _ => match background {
                 Background::Fails => Err(Failure::NativeUnavailable),
                 Background::HasNoTerminal => Ok(None),
@@ -231,6 +244,49 @@ fn validate_workload_subject(
     Ok(())
 }
 
+/// The device number of the controlling terminal in `/proc/PID/stat`
+/// (`tty_nr`, the field after the process group and session), in the kernel's
+/// `new_encode_dev` form, or `None` when the process has none.
+fn controlling_terminal_number(stat: &[u8]) -> Option<u64> {
+    let end = stat.iter().rposition(|byte| *byte == b')')?;
+    std::str::from_utf8(&stat[end + 1..])
+        .ok()?
+        .split_whitespace()
+        .nth(4)?
+        .parse::<u64>()
+        .ok()
+        .filter(|number| *number != 0)
+}
+
+/// A device number in the kernel's `new_encode_dev` form, which `tty_nr` uses.
+fn encoded_device(device: u64) -> u64 {
+    let (major, minor) = (
+        u64::from(nix::libc::major(device)),
+        u64::from(nix::libc::minor(device)),
+    );
+    (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)
+}
+
+/// Whether the process's standard input, output or error is a character
+/// device that is its controlling terminal.
+fn standard_stream_is_controlling_terminal() -> bool {
+    let Ok(stat) = std::fs::read("/proc/self/stat") else {
+        return false;
+    };
+    let Some(terminal) = controlling_terminal_number(&stat) else {
+        return false;
+    };
+    (0..3).any(|descriptor| {
+        // SAFETY: descriptors 0 to 2 are borrowed for this one fstat call and
+        // never closed or retained.
+        let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(descriptor) };
+        nix::sys::stat::fstat(borrowed).is_ok_and(|stat| {
+            stat.st_mode & nix::libc::S_IFMT == nix::libc::S_IFCHR
+                && encoded_device(stat.st_rdev) == terminal
+        })
+    })
+}
+
 fn process_start_time(stat: &[u8]) -> Result<u64, Failure> {
     let end = stat
         .iter()
@@ -253,6 +309,21 @@ mod tests {
         configure_subject(&mut command, 42, 9876);
         let arguments: Vec<_> = command.get_args().collect();
         assert_eq!(arguments, ["--process", "42,9876", "--notify-fd", "3"]);
+    }
+
+    #[test]
+    fn the_controlling_terminal_number_is_read_after_the_command_name() {
+        // /proc/PID/stat: pid (comm) state ppid pgrp session tty_nr ...
+        let stat = b"42 (name with ) chars) S 1 42 42 34816 42 0";
+        assert_eq!(controlling_terminal_number(stat), Some(34816));
+        assert_eq!(controlling_terminal_number(b"42 (x) S 1 42 42 0 -1"), None);
+        assert_eq!(controlling_terminal_number(b"42 (truncated)"), None);
+        // pts/0 is device 136:0, which the kernel encodes as 136 << 8.
+        assert_eq!(encoded_device(nix::libc::makedev(136, 0)), 34816);
+        assert_eq!(
+            encoded_device(nix::libc::makedev(136, 300)),
+            (300 & 0xff) | (136 << 8) | ((300 & !0xff) << 12)
+        );
     }
 
     #[test]
@@ -477,11 +548,29 @@ mod tests {
         const TEST: &str = "privilege::grants::tty_agent::tests::the_controlling_terminal_decides_an_administrator_request_whatever_stdin_is";
         match std::env::var(ROLE).as_deref() {
             Ok("foreground") => {
+                // The `curl ... | sh` shape: input is a pipe, output is the
+                // terminal.
                 assert!(!std::io::stdin().is_terminal());
+                assert!(std::io::stdout().is_terminal());
                 assert!(TtyAgent::usable_terminal(Background::HasNoTerminal)
                     .unwrap()
                     .is_some());
                 // A launch has the same terminal, and keeps its own rules.
+                assert!(TtyAgent::usable_terminal(Background::Fails)
+                    .unwrap()
+                    .is_some());
+                return;
+            }
+            // A child of a full-screen program: foreground group, but every
+            // standard stream is piped. It must not prompt on the shared
+            // terminal. A launch keeps its own rule.
+            Ok("streams-piped") => {
+                assert!(!std::io::stdin().is_terminal());
+                assert!(!std::io::stdout().is_terminal());
+                assert!(!std::io::stderr().is_terminal());
+                assert!(TtyAgent::usable_terminal(Background::HasNoTerminal)
+                    .unwrap()
+                    .is_none());
                 assert!(TtyAgent::usable_terminal(Background::Fails)
                     .unwrap()
                     .is_some());
@@ -520,10 +609,11 @@ mod tests {
             _ => {}
         }
 
-        for (role, controlling) in [
-            ("foreground", true),
-            ("none", false),
-            ("background-leader", true),
+        for (role, controlling, output_on_terminal) in [
+            ("foreground", true, true),
+            ("streams-piped", true, false),
+            ("none", false, false),
+            ("background-leader", true, false),
         ] {
             let mut master = -1;
             let mut slave = -1;
@@ -551,7 +641,11 @@ mod tests {
                 .args(["--exact", TEST])
                 .env(ROLE, role)
                 .stdin(Stdio::piped())
-                .stdout(Stdio::null())
+                .stdout(if output_on_terminal {
+                    Stdio::from(slave.try_clone().unwrap())
+                } else {
+                    Stdio::null()
+                })
                 .stderr(Stdio::null());
             // SAFETY: only async-signal-safe calls run between fork and exec.
             // The child leads a session, and takes the pseudo-terminal slave as
