@@ -4,17 +4,41 @@ use std::time::Duration;
 use wait_timeout::ChildExt;
 
 fn bounded_output(command: &mut Command) -> Output {
+    use std::io::Read;
     let mut child = command.spawn().unwrap();
-    if child
-        .wait_timeout(Duration::from_secs(10))
-        .unwrap()
-        .is_none()
-    {
+    // Drain both pipes while waiting: output larger than a pipe buffer, such
+    // as top-level help, would otherwise block the child until the timeout.
+    let drain = |stream: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut stream) = stream {
+                stream.read_to_end(&mut bytes).unwrap();
+            }
+            bytes
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    );
+    let Some(status) = child.wait_timeout(Duration::from_secs(10)).unwrap() else {
         child.kill().unwrap();
         child.wait().unwrap();
         panic!("noninteractive privilege control must return without a prompt");
+    };
+    Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
     }
-    child.wait_with_output().unwrap()
 }
 
 fn invoke(arguments: &[&str]) -> Output {
