@@ -12,7 +12,54 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-pub(super) const HELLO: &[u8; 8] = b"DVPRIV1\0";
+pub(super) const HELLO: &[u8; 8] = b"DVPRIV2\0";
+
+/// Why a coordinator greeting is not this release's. The greeting precedes
+/// every request, so a coordinator of another wire version is refused before
+/// anything is sent or any agent starts (ADR 0145).
+fn hello_refusal(hello: &[u8]) -> Option<Failure> {
+    if hello == HELLO {
+        None
+    } else if hello.starts_with(b"DVPRIV") {
+        Some(Failure::IncompatibleService)
+    } else {
+        Some(Failure::ProtocolViolation)
+    }
+}
+
+/// What kind of native approval a request can wait for.
+#[derive(Clone, Copy)]
+pub(super) enum Approval<'a> {
+    None,
+    /// A workload launch. Its frame is the same whether or not a terminal
+    /// agent exists, and the coordinator always allows PolicyKit to prompt.
+    Launch,
+    /// A new administrator grant: the frame to send when this process started
+    /// a terminal agent for the request, beside the plain frame (ADR 0145).
+    Administrator {
+        with_terminal_agent: &'a [u8],
+    },
+}
+
+impl<'a> Approval<'a> {
+    pub(super) fn is_requested(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// The frame to send, once it is known whether a terminal agent serves
+    /// the request. Only an administrator request has a second frame.
+    fn frame<'b>(self, plain: &'b [u8], terminal_agent: bool) -> &'b [u8]
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Administrator {
+                with_terminal_agent,
+            } if terminal_agent => with_terminal_agent,
+            _ => plain,
+        }
+    }
+}
 
 pub(super) use super::packet::receive_owned;
 pub(super) fn exchange(
@@ -20,7 +67,7 @@ pub(super) fn exchange(
     request: &[u8],
     execution: Option<bool>,
     deadline_seconds: u32,
-    approval: bool,
+    approval: Approval<'_>,
     program: Option<std::os::fd::RawFd>,
 ) -> Result<Vec<u8>, (Failure, Option<bool>)> {
     exchange_descriptors(
@@ -39,7 +86,7 @@ pub(super) fn exchange_with_launch_descriptors(
     request: &[u8],
     execution: Option<bool>,
     deadline_seconds: u32,
-    approval: bool,
+    approval: Approval<'_>,
     launch: Option<&[std::os::fd::RawFd; 3]>,
 ) -> Result<Vec<u8>, (Failure, Option<bool>)> {
     exchange_descriptors(
@@ -60,12 +107,12 @@ fn exchange_descriptors(
     request: &[u8],
     execution: Option<bool>,
     deadline_seconds: u32,
-    approval: bool,
+    approval: Approval<'_>,
     launch: Option<&[std::os::fd::RawFd; 3]>,
     program: Option<std::os::fd::RawFd>,
 ) -> Result<Vec<u8>, (Failure, Option<bool>)> {
-    if launch.is_some() && (execution.is_some() || approval)
-        || program.is_some() && (execution.is_none() || !approval)
+    if launch.is_some() && (execution.is_some() || approval.is_requested())
+        || program.is_some() && (execution.is_none() || !approval.is_requested())
     {
         return Err((Failure::InvalidRequest, Some(false)));
     }
@@ -112,14 +159,20 @@ fn exchange_descriptors(
     }
     wait_readable(&socket, 10).map_err(|failure| (failure, Some(false)))?;
     let hello = receive_owned(&socket).map_err(|_| (Failure::ProtocolViolation, Some(false)))?;
-    if hello.bytes != HELLO || !hello.descriptors.is_empty() || !alive(&peer_pidfd) {
+    if let Some(failure) = hello_refusal(&hello.bytes) {
+        return Err((failure, Some(false)));
+    }
+    if !hello.descriptors.is_empty() || !alive(&peer_pidfd) {
         return Err((Failure::ProtocolViolation, Some(false)));
     }
-    let agent = if approval {
-        super::tty_agent::TtyAgent::for_request().map_err(|failure| (failure, Some(false)))?
-    } else {
-        None
-    };
+    let agent = match approval {
+        Approval::None => Ok(None),
+        // Workload launches keep their agent selection (ADR 0145).
+        Approval::Launch => super::tty_agent::TtyAgent::for_request(),
+        Approval::Administrator { .. } => super::tty_agent::TtyAgent::for_administrator_request(),
+    }
+    .map_err(|failure| (failure, Some(false)))?;
+    let request = approval.frame(request, agent.is_some());
     let events = execution
         .map(|_| super::execution_io::event_pair())
         .transpose()
@@ -156,7 +209,9 @@ fn exchange_descriptors(
         ));
     }
     match &signals {
-        Some(signals) if approval => signals.wait_for_answer(&socket, deadline_seconds),
+        Some(signals) if approval.is_requested() => {
+            signals.wait_for_answer(&socket, deadline_seconds)
+        }
         _ => wait_readable(
             &socket,
             if execution.is_some() {
@@ -228,6 +283,43 @@ fn wait_readable(fd: &impl AsFd, seconds: u32) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_coordinator_of_another_wire_version_is_refused_before_any_request() {
+        // The released 0.5.6 coordinator greets with DVPRIV1.
+        assert_eq!(HELLO, b"DVPRIV2\0");
+        assert_eq!(hello_refusal(HELLO), None);
+        assert_eq!(
+            hello_refusal(b"DVPRIV1\0"),
+            Some(Failure::IncompatibleService)
+        );
+        assert_eq!(
+            hello_refusal(b"DVPRIV3\0"),
+            Some(Failure::IncompatibleService)
+        );
+        assert_eq!(
+            hello_refusal(b"DVSUDO1\0"),
+            Some(Failure::ProtocolViolation)
+        );
+        assert_eq!(hello_refusal(b""), Some(Failure::ProtocolViolation));
+    }
+
+    #[test]
+    fn only_an_administrator_request_switches_frames_for_its_terminal_agent() {
+        let (plain, terminal) = (b"plain".as_slice(), b"terminal".as_slice());
+        let administrator = Approval::Administrator {
+            with_terminal_agent: terminal,
+        };
+        assert_eq!(administrator.frame(plain, false), plain);
+        assert_eq!(administrator.frame(plain, true), terminal);
+        for approval in [Approval::None, Approval::Launch] {
+            assert_eq!(approval.frame(plain, true), plain);
+            assert_eq!(approval.frame(plain, false), plain);
+        }
+        assert!(!Approval::None.is_requested());
+        assert!(Approval::Launch.is_requested());
+        assert!(administrator.is_requested());
+    }
 
     #[test]
     fn truncated_descriptor_messages_close_every_installed_pipe_writer() {

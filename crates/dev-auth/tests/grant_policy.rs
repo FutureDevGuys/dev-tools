@@ -918,3 +918,74 @@ fn a_drain_refusal_is_the_documented_retryable_draining_result() {
         assert_eq!(serde_json::to_value(failure).unwrap(), kind);
     }
 }
+
+#[test]
+fn a_request_without_a_terminal_ends_with_the_retryable_approval_required_result_and_its_guidance()
+{
+    // ADR 0145: `error_kind` `approval_required`, exit 3, `changed` false, and
+    // guidance that names the three ways forward.
+    let refused = dev_auth::privilege::grants::ControlResult::failure(
+        "request",
+        Failure::ApprovalRequired,
+        Some(false),
+    );
+    assert_eq!(refused.exit_code(), 3);
+    let document = serde_json::to_value(&refused).unwrap();
+    assert_eq!(document["schema"], "dev-auth-administrator-grant-result-v1");
+    assert_eq!(document["error_kind"], "approval_required");
+    assert_eq!(document["changed"], false);
+    assert!(document.get("grant").is_none());
+    let message = Failure::ApprovalRequired.message();
+    for guidance in [
+        "approve from a terminal",
+        "dev-auth privilege run --duration D -- INTERPRETER SCRIPT",
+        "started from a terminal",
+        "--approval-agent session",
+    ] {
+        assert!(
+            message.contains(guidance),
+            "missing {guidance:?}: {message}"
+        );
+    }
+    // A denial is a different, final result.
+    assert_eq!(Failure::ApprovalDenied.exit_code(), 4);
+}
+
+#[test]
+fn the_approval_offer_allows_an_agent_only_for_a_terminal_agent_or_the_session_choice() {
+    use dev_auth::privilege::grants::{ApprovalAgent, ApprovalOffer};
+    assert_eq!(ApprovalAgent::default(), ApprovalAgent::Terminal);
+    assert!(!ApprovalOffer::default().allows_user_interaction());
+    for (agent, terminal_agent, interactive) in [
+        (ApprovalAgent::Terminal, false, false),
+        (ApprovalAgent::Terminal, true, true),
+        (ApprovalAgent::Session, false, true),
+        (ApprovalAgent::Session, true, true),
+    ] {
+        assert_eq!(
+            ApprovalOffer::new(agent, terminal_agent).allows_user_interaction(),
+            interactive,
+            "{agent:?} {terminal_agent}"
+        );
+    }
+    assert_eq!(
+        serde_json::to_value(ApprovalAgent::Terminal).unwrap(),
+        "terminal"
+    );
+    assert_eq!(
+        serde_json::to_value(ApprovalAgent::Session).unwrap(),
+        "session"
+    );
+    // The offer decodes strictly, and an absent field is the narrow default.
+    assert_eq!(
+        serde_json::from_value::<ApprovalOffer>(serde_json::json!({})).unwrap(),
+        ApprovalOffer::default()
+    );
+    for undeclared in [
+        serde_json::json!({"allow": true}),
+        serde_json::json!({"agent": "desktop"}),
+        serde_json::json!({"terminal_agent": "yes"}),
+    ] {
+        assert!(serde_json::from_value::<ApprovalOffer>(undeclared).is_err());
+    }
+}

@@ -1,4 +1,4 @@
-use super::model::{Envelope, FRAME_LIMIT, WIRE_SCHEMA};
+use super::model::{ApprovalOffer, Envelope, FRAME_LIMIT, WIRE_SCHEMA};
 use super::native::{self, Caller, Look, Unobserved};
 use super::policy::{Account, NativeScope, Policy};
 use super::{
@@ -721,6 +721,7 @@ async fn connection(service: Arc<Service>, descriptor: OwnedFd) -> Result<(), Fa
     let operation = envelope.request.operation();
     let response = if envelope.schema != WIRE_SCHEMA
         || envelope.request.validate().is_err()
+        || !approval_offer_valid(&envelope.request, &envelope.approval)
         || !request_descriptors_valid(&envelope.request, streams.len())
     {
         ControlResult::failure(operation, Failure::InvalidRequest, Some(false))
@@ -729,6 +730,7 @@ async fn connection(service: Arc<Service>, descriptor: OwnedFd) -> Result<(), Fa
             &service,
             caller,
             envelope.request,
+            envelope.approval,
             streams,
             descriptor.get_ref(),
         )
@@ -736,6 +738,31 @@ async fn connection(service: Arc<Service>, descriptor: OwnedFd) -> Result<(), Fa
     };
     let bytes = serde_json::to_vec(&response).map_err(|_| Failure::RuntimeFailure)?;
     send_packet(&descriptor, &bytes).await
+}
+
+/// An approval offer belongs to a new administrator grant request, the two
+/// requests that ask PolicyKit for an approval under the caller's choice of
+/// agent. Any other request, including a workload launch, carries none, so a
+/// client cannot select an agent for work that does not take its choice
+/// (ADR 0145).
+fn approval_offer_valid(request: &ControlRequest, offer: &ApprovalOffer) -> bool {
+    offer.is_default()
+        || matches!(
+            request,
+            ControlRequest::Request { .. } | ControlRequest::Run { .. }
+        )
+}
+
+/// Whether PolicyKit may use an agent for the approval this request needs. A
+/// workload launch always may, as before. An administrator grant request may
+/// only for its own terminal agent or when the caller chose the session agent.
+fn interactive_approval(request: &ControlRequest, offer: &ApprovalOffer) -> bool {
+    match request {
+        ControlRequest::Request { .. } | ControlRequest::Run { .. } => {
+            offer.allows_user_interaction()
+        }
+        _ => true,
+    }
 }
 
 fn request_descriptors_valid(request: &ControlRequest, count: usize) -> bool {
@@ -756,10 +783,12 @@ async fn dispatch(
     service: &Arc<Service>,
     mut caller: Caller,
     request: ControlRequest,
+    offer: ApprovalOffer,
     streams: Vec<OwnedFd>,
     connection: &OwnedFd,
 ) -> ControlResult {
     let operation = request.operation();
+    let interactive = interactive_approval(&request, &offer);
     if let Err(failure) = normalize_execution_scope(service, &mut caller).await {
         return ControlResult::failure(operation, failure, Some(false));
     }
@@ -783,10 +812,28 @@ async fn dispatch(
     let mut progress = Progress::default();
     let result = match request {
         ControlRequest::Request { request } => {
-            issue(service, &caller, request, &mut progress, connection, false).await
+            issue(
+                service,
+                &caller,
+                request,
+                &mut progress,
+                connection,
+                false,
+                interactive,
+            )
+            .await
         }
         ControlRequest::LaunchRequest { request } => {
-            issue(service, &caller, request, &mut progress, connection, true).await
+            issue(
+                service,
+                &caller,
+                request,
+                &mut progress,
+                connection,
+                true,
+                interactive,
+            )
+            .await
         }
         ControlRequest::ActivateLaunch { grant, bootstrap } => {
             activate_launch(
@@ -814,6 +861,7 @@ async fn dispatch(
                     request: GrantRequest::command(authority, duration_seconds),
                     executable,
                     execution,
+                    interactive,
                 },
                 streams,
                 connection,
@@ -951,6 +999,7 @@ async fn issue(
     progress: &mut Progress,
     control: &OwnedFd,
     pending_launch: bool,
+    interactive: bool,
 ) -> Result<ControlResult, Failure> {
     drop(setup_admission(service)?);
     let launch_owner = pending_launch
@@ -988,8 +1037,15 @@ async fn issue(
             account: scope.account.clone(),
         }
     };
-    let approval =
-        super::approval::approve(caller, &request, &format!("{id:032x}"), control, None).await;
+    let approval = super::approval::approve(
+        caller,
+        &request,
+        &format!("{id:032x}"),
+        control,
+        None,
+        interactive,
+    )
+    .await;
     let mut state = service.state.lock().await;
     drop(pending);
     approval?;
@@ -5452,5 +5508,123 @@ mod tests {
             preflight_answer(Ok(7), GrantUse::Unobserved),
             Err(Failure::NativeUnavailable)
         );
+    }
+
+    /// The ADR 0145 table, taken from the assignment and not from the code: a
+    /// new administrator grant asks PolicyKit for an agent only for its own
+    /// terminal agent or when the caller chose the session agent. A workload
+    /// launch keeps asking, whatever its frame says.
+    #[test]
+    fn administrator_requests_reach_an_agent_only_through_a_terminal_agent_or_the_session_choice() {
+        use super::super::client::frames;
+        use super::super::ApprovalAgent::{Session, Terminal};
+        let user = GrantRequest {
+            scope: GrantScope::User,
+            authority: Authority::Administrator,
+            duration_seconds: 60,
+            idle_seconds: None,
+            uses: None,
+        };
+        let run = ControlRequest::Run {
+            authority: Authority::Administrator,
+            duration_seconds: 60,
+            executable: "/usr/bin/true".into(),
+            execution: super::super::Execution {
+                program: "/usr/bin/true".into(),
+                arguments: vec![],
+                working_directory: "/".into(),
+                environment: vec![],
+                terminal: false,
+            },
+        };
+        for (name, request) in [
+            (
+                "request",
+                ControlRequest::Request {
+                    request: user.clone(),
+                },
+            ),
+            ("run", run),
+        ] {
+            // (choice, a terminal agent serves the request) -> interaction.
+            for (agent, terminal_agent, interactive) in [
+                (Terminal, false, false),
+                (Terminal, true, true),
+                (Session, false, true),
+                (Session, true, true),
+            ] {
+                let (plain, with_agent) = frames(&request, agent).unwrap();
+                let sent = if terminal_agent { with_agent } else { plain };
+                let envelope: Envelope = serde_json::from_slice(&sent).unwrap();
+                assert!(approval_offer_valid(&envelope.request, &envelope.approval));
+                assert_eq!(
+                    interactive_approval(&envelope.request, &envelope.approval),
+                    interactive,
+                    "{name} {agent:?} terminal agent {terminal_agent}"
+                );
+                // The value that reaches PolicyKit's CheckAuthorization.
+                assert_eq!(
+                    super::super::approval::authorization_flags(interactive_approval(
+                        &envelope.request,
+                        &envelope.approval
+                    )),
+                    u32::from(interactive),
+                    "{name} {agent:?} terminal agent {terminal_agent}"
+                );
+            }
+        }
+        // A frame that omits the offer, as an older client's does, asks for
+        // no agent: a request never reaches one by leaving a field out.
+        let bare = serde_json::json!({
+            "schema": WIRE_SCHEMA,
+            "request": ControlRequest::Request { request: user.clone() },
+        });
+        let envelope: Envelope = serde_json::from_value(bare).unwrap();
+        assert!(!interactive_approval(&envelope.request, &envelope.approval));
+
+        // A workload launch is unchanged: its default offer allows an agent.
+        let launch = ControlRequest::LaunchRequest {
+            request: user.clone(),
+        };
+        let (plain, with_agent) = frames(&launch, Terminal).unwrap();
+        assert_eq!(
+            plain, with_agent,
+            "a launch frame never depends on the agent"
+        );
+        let envelope: Envelope = serde_json::from_slice(&plain).unwrap();
+        assert!(approval_offer_valid(&envelope.request, &envelope.approval));
+        assert!(interactive_approval(&envelope.request, &envelope.approval));
+        assert_eq!(
+            super::super::approval::authorization_flags(interactive_approval(
+                &envelope.request,
+                &envelope.approval
+            )),
+            1
+        );
+
+        // Only the two administrator requests may carry an offer at all.
+        let offer = ApprovalOffer::new(Session, true);
+        let grant = "0123456789abcdef0123456789abcdef".to_owned();
+        for request in [
+            launch,
+            ControlRequest::Status { requirement: None },
+            ControlRequest::Inspect {
+                grant: grant.clone(),
+            },
+            ControlRequest::Revoke {
+                grant: grant.clone(),
+            },
+            ControlRequest::Leave,
+            ControlRequest::Delegate {
+                grant,
+                request: user,
+            },
+        ] {
+            assert!(
+                !approval_offer_valid(&request, &offer),
+                "{} accepted an approval offer",
+                request.operation()
+            );
+        }
     }
 }

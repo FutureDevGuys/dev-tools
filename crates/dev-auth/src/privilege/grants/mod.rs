@@ -8,11 +8,11 @@ mod native_text;
 pub mod policy;
 
 pub use cli_spec::{direct_specification, specification, DirectGrantCommand};
-pub use client::{control, run_program};
+pub use client::{control, control_with, run_program, run_program_with};
 pub use model::{
-    parse_duration, Authority, ControlRequest, ControlResult, Execution, Failure, Grant,
-    GrantRequest, GrantRequirement, GrantScope, GrantState, OutputCounts, OutputObservation,
-    RESULT_SCHEMA,
+    parse_duration, ApprovalAgent, ApprovalOffer, Authority, ControlRequest, ControlResult,
+    Execution, Failure, Grant, GrantRequest, GrantRequirement, GrantScope, GrantState,
+    OutputCounts, OutputObservation, RESULT_SCHEMA,
 };
 
 #[cfg(target_os = "linux")]

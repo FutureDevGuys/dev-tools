@@ -204,6 +204,16 @@ mod alias_grammar {
                 "--",
                 "converge",
             ],
+            vec![
+                "run",
+                "--duration",
+                "2h",
+                "--approval-agent",
+                "session",
+                "--",
+                "/usr/bin/bash",
+                "./converge.sh",
+            ],
         ] {
             let nested = specification()
                 .try_get_matches_from(std::iter::once("grant").chain(arguments.iter().copied()))
@@ -281,6 +291,27 @@ mod alias_grammar {
                 "--",
                 "/usr/bin/id",
             ],
+            vec![
+                "run",
+                "--duration",
+                "2h",
+                "--approval-agent",
+                "desktop",
+                "--",
+                "/usr/bin/id",
+            ],
+            vec![
+                "delegate",
+                "selected-grant",
+                "--scope",
+                "user",
+                "--authority",
+                "administrator",
+                "--duration",
+                "12h",
+                "--approval-agent",
+                "session",
+            ],
         ] {
             let nested = specification()
                 .try_get_matches_from(std::iter::once("grant").chain(arguments.iter().copied()))
@@ -344,6 +375,154 @@ fn an_explicit_overnight_noninteractive_request_never_prompts_or_creates_a_grant
     assert_eq!(result["changed"], false);
     assert_eq!(result["error_kind"], "approval_required");
     assert!(result.get("grant").is_none_or(serde_json::Value::is_null));
+}
+
+/// ADR 0145: the choice of approval agent belongs to the two commands that
+/// obtain a new administrator grant. `terminal` is the default.
+#[test]
+fn the_approval_agent_option_is_published_for_request_and_run_only() {
+    for arguments in [
+        ["privilege", "grant", "request", "--help"].as_slice(),
+        &["privilege", "grant", "run", "--help"],
+        &["privilege", "run", "--help"],
+    ] {
+        let output = invoke(arguments);
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.contains("--approval-agent"), "{arguments:?}: {help}");
+        assert!(
+            help.contains("[default: terminal]"),
+            "{arguments:?}: {help}"
+        );
+        assert!(
+            help.contains("[possible values: terminal, session]"),
+            "{arguments:?}: {help}"
+        );
+    }
+    for arguments in [
+        ["privilege", "grant", "delegate", "--help"].as_slice(),
+        &["privilege", "delegate", "--help"],
+        &["privilege", "grant", "exec", "--help"],
+        &["privilege", "grant", "status", "--help"],
+        &["privilege", "grant", "inspect", "--help"],
+        &["privilege", "grant", "revoke", "--help"],
+        &["privilege", "grant", "leave", "--help"],
+    ] {
+        let output = invoke(arguments);
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(!help.contains("approval-agent"), "{arguments:?}: {help}");
+    }
+}
+
+#[test]
+fn shell_completions_offer_the_approval_agent_values() {
+    // A completion script is larger than a pipe buffer, so it goes to a file.
+    let directory = tempfile::tempdir().unwrap();
+    for shell in ["bash", "fish", "zsh"] {
+        let path = directory.path().join(shell);
+        let status = Command::new(env!("CARGO_BIN_EXE_dev-auth"))
+            .args(["completion", shell])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(std::fs::File::create(&path).unwrap())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{shell}: {status:?}");
+        let script = std::fs::read_to_string(&path).unwrap();
+        assert!(script.contains("approval-agent"), "{shell}");
+        assert!(script.contains("session"), "{shell}");
+    }
+}
+
+#[test]
+fn an_unknown_approval_agent_or_one_on_another_command_is_an_invalid_request() {
+    for arguments in [
+        vec![
+            "privilege",
+            "grant",
+            "request",
+            "--scope",
+            "user",
+            "--authority",
+            "administrator",
+            "--duration",
+            "1m",
+            "--approval-agent",
+            "desktop",
+        ],
+        vec![
+            "privilege",
+            "grant",
+            "request",
+            "--scope",
+            "user",
+            "--authority",
+            "administrator",
+            "--duration",
+            "1m",
+            "--approval-agent",
+        ],
+        vec![
+            "privilege",
+            "grant",
+            "delegate",
+            "0123456789abcdef0123456789abcdef",
+            "--scope",
+            "user",
+            "--authority",
+            "administrator",
+            "--duration",
+            "1m",
+            "--approval-agent",
+            "session",
+        ],
+    ] {
+        let mut arguments = arguments;
+        arguments.extend(["--non-interactive", "--format", "json"]);
+        let output = invoke(&arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["error_kind"], "invalid_request", "{arguments:?}");
+        assert_eq!(result["changed"], false);
+    }
+}
+
+/// `--non-interactive` never reaches an agent, whichever agent is chosen, and
+/// the human result carries the guidance of ADR 0145.
+#[test]
+fn a_noninteractive_request_is_approval_required_with_guidance_for_every_agent_choice() {
+    for agent in ["terminal", "session"] {
+        let output = invoke(&[
+            "privilege",
+            "grant",
+            "request",
+            "--scope",
+            "user",
+            "--authority",
+            "administrator",
+            "--duration",
+            "1m",
+            "--approval-agent",
+            agent,
+            "--non-interactive",
+        ]);
+        assert_eq!(output.status.code(), Some(3), "{agent}: {output:?}");
+        assert!(output.stdout.is_empty(), "{agent}: {output:?}");
+        let message = String::from_utf8(output.stderr).unwrap();
+        // The cause is `--non-interactive`, so the advice is to rerun without
+        // it from a terminal, and never to choose an agent.
+        assert!(
+            message.contains("--non-interactive never asks"),
+            "{agent}: {message}"
+        );
+        assert!(
+            message.contains("without it from a terminal"),
+            "{agent}: {message}"
+        );
+        assert!(!message.contains("--approval-agent"), "{agent}: {message}");
+    }
 }
 
 #[test]
@@ -938,6 +1117,34 @@ mod privilege_run {
             !String::from_utf8_lossy(&output.stdout).contains("subjects"),
             "the program printed its output, so it ran"
         );
+    }
+
+    #[test]
+    fn a_noninteractive_run_is_approval_required_for_every_agent_choice() {
+        let bin = native_program_on_path();
+        for agent in ["terminal", "session"] {
+            let output = run_with_path(
+                bin.path(),
+                &[
+                    "--duration",
+                    "2h",
+                    "--approval-agent",
+                    agent,
+                    "--non-interactive",
+                    "--format",
+                    "json",
+                    "--result-file",
+                    "/nonexistent/result.json",
+                    "--",
+                    "fixture-program",
+                ],
+            );
+            assert_eq!(output.status.code(), Some(3), "{agent}: {output:?}");
+            let result = json(&output);
+            assert_eq!(result["operation"], "run");
+            assert_eq!(result["error_kind"], "approval_required");
+            assert_eq!(result["changed"], false);
+        }
     }
 
     #[test]

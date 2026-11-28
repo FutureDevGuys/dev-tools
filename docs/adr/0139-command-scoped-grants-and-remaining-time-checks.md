@@ -180,3 +180,7 @@ Hermetic tests need no root, sudo, PolicyKit, systemd or D-Bus. They use tempora
 - the CLI refuses a noninteractive `run`, a missing program and a script before it connects.
 
 Starting the program in its boundary, routing its sudo, the confinement and namespace checks against a live caller, the signal cancellation of a pending approval, and stopping the tree need an owned cgroup boundary or a coordinator, so they have no hermetic test. Native acceptance remains pending. It needs a real approval of `run`, sudo from the program and from a grandchild, a sibling process's sudo during the run, a program that exits while a background child runs, expiry during a sudo job, `leave` from inside the tree, logout during a run, an interrupt during approval, a confined caller, a trust change during a run, and `status --require-remaining` inside and outside the tree.
+
+## Later change
+
+[ADR 0145](0145-terminal-approval-of-administrator-grants.md) adds `--approval-agent terminal|session` to `run`. Without a terminal and without `--approval-agent session`, `run` returns `approval_required` and starts nothing.
