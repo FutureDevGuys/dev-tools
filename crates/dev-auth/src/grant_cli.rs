@@ -382,6 +382,12 @@ fn run_with_specification(arguments: Vec<OsString>, grammar: Command, name: &str
         ControlRequest::Request { .. } | ControlRequest::Run { .. }
     ) && arguments.get_flag("non-interactive")
     {
+        // `--non-interactive` never asks anyone, so advice to choose an agent
+        // cannot help: say what it does and how to approve (ADR 0145).
+        if !json {
+            eprintln!("dev-auth: --non-interactive never asks for approval; run this command without it from a terminal to approve there");
+            return Failure::ApprovalRequired.exit_code();
+        }
         return output(
             ControlResult::failure(name, Failure::ApprovalRequired, Some(false)),
             json,
@@ -425,7 +431,7 @@ fn run_with_specification(arguments: Vec<OsString>, grammar: Command, name: &str
             }
         }
         if let Some(error) = result.error_kind {
-            eprintln!("dev-auth: {}", error.message());
+            eprintln!("dev-auth: {}", error.message_for(agent));
         }
         #[cfg(target_os = "linux")]
         if result.error_kind.is_none() {
@@ -437,8 +443,9 @@ fn run_with_specification(arguments: Vec<OsString>, grammar: Command, name: &str
         }
         return code;
     }
-    let result = dev_auth::privilege::grants::control_with(request, approval_agent(arguments));
-    output(result, json)
+    let agent = approval_agent(arguments);
+    let result = dev_auth::privilege::grants::control_with(request, agent);
+    output_with(result, json, agent)
 }
 
 #[cfg(target_os = "linux")]
@@ -560,6 +567,20 @@ pub(super) fn payload(arguments: Vec<OsString>) -> i32 {
 }
 
 fn output(result: ControlResult, json: bool) -> i32 {
+    output_with(
+        result,
+        json,
+        dev_auth::privilege::grants::ApprovalAgent::Terminal,
+    )
+}
+
+/// The human message of `approval_required` names the cause: an agent that
+/// the caller allowed found nobody to answer, as opposed to no terminal.
+fn output_with(
+    result: ControlResult,
+    json: bool,
+    agent: dev_auth::privilege::grants::ApprovalAgent,
+) -> i32 {
     let code = result.exit_code();
     if json {
         let stdout = std::io::stdout();
@@ -569,7 +590,7 @@ fn output(result: ControlResult, json: bool) -> i32 {
             return 1;
         }
     } else if let Some(error) = result.error_kind {
-        eprintln!("dev-auth: {}", error.message());
+        eprintln!("dev-auth: {}", error.message_for(agent));
     } else {
         let stdout = std::io::stdout();
         let mut stdout = stdout.lock();

@@ -419,6 +419,9 @@ pub enum Failure {
     /// The coordinator admits no new work while it drains, and the same step
     /// can be rerun once the service manager restarts it (ADR 0144).
     Draining,
+    /// The coordinator speaks another wire version than this executable. The
+    /// two sides refuse each other before any request is sent (ADR 0145).
+    IncompatibleService,
 }
 
 impl Failure {
@@ -431,6 +434,7 @@ impl Failure {
             | Self::NativeUnavailable
             | Self::Busy
             | Self::Draining
+            | Self::IncompatibleService
             | Self::InsufficientRemaining => 3,
             Self::ApprovalDenied
             | Self::AuthorityDenied
@@ -446,7 +450,7 @@ impl Failure {
         match self {
             Self::InvalidRequest => "invalid administrator grant request",
             Self::RequiresSetup => "administrator service requires product setup",
-            Self::ApprovalRequired => "a new administrator grant requires approval from a terminal; approve from a terminal, or run the script under `dev-auth privilege run --duration D -- INTERPRETER SCRIPT` started from a terminal, or pass --approval-agent session to allow the desktop approval agent",
+            Self::ApprovalRequired => "a new administrator grant requires approval from a terminal; approve from a terminal, or, if your grant policy allows the command scope, run the script under `dev-auth privilege run --duration D -- INTERPRETER SCRIPT` started from a terminal, or pass --approval-agent session to allow the desktop approval agent",
             Self::ApprovalDenied => "native administrator approval was denied",
             Self::AuthorityDenied => {
                 "native identity or administrator policy denied this operation"
@@ -469,6 +473,22 @@ impl Failure {
             Self::Draining => {
                 "the grant coordinator is draining and admits no new work; running commands continue; rerun this step once dev-auth-grants.service restarts"
             }
+            Self::IncompatibleService => {
+                "the administrator service and this dev-auth executable are different releases; rerun product setup, or restart dev-auth-grants.service, so that both match"
+            }
+        }
+    }
+
+    /// The message of a failure for a caller that chose `agent`. A request
+    /// that allowed the session agent and still got `approval_required` found
+    /// no agent that could answer, so advice to pass that choice cannot help
+    /// it (ADR 0145).
+    pub const fn message_for(self, agent: ApprovalAgent) -> &'static str {
+        match (self, agent) {
+            (Self::ApprovalRequired, ApprovalAgent::Session) => {
+                "no approval agent answered this administrator grant request; start the command from a terminal to approve it there, or, if your grant policy allows the command scope, run the script under `dev-auth privilege run --duration D -- INTERPRETER SCRIPT` started from a terminal"
+            }
+            _ => self.message(),
         }
     }
 }

@@ -511,14 +511,17 @@ fn a_noninteractive_request_is_approval_required_with_guidance_for_every_agent_c
         assert_eq!(output.status.code(), Some(3), "{agent}: {output:?}");
         assert!(output.stdout.is_empty(), "{agent}: {output:?}");
         let message = String::from_utf8(output.stderr).unwrap();
-        for guidance in [
-            "approve from a terminal",
-            "dev-auth privilege run --duration D -- INTERPRETER SCRIPT",
-            "started from a terminal",
-            "--approval-agent session",
-        ] {
-            assert!(message.contains(guidance), "{agent}: {message}");
-        }
+        // The cause is `--non-interactive`, so the advice is to rerun without
+        // it from a terminal, and never to choose an agent.
+        assert!(
+            message.contains("--non-interactive never asks"),
+            "{agent}: {message}"
+        );
+        assert!(
+            message.contains("without it from a terminal"),
+            "{agent}: {message}"
+        );
+        assert!(!message.contains("--approval-agent"), "{agent}: {message}");
     }
 }
 

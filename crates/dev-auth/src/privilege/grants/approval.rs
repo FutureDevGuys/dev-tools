@@ -137,19 +137,25 @@ pub(super) const fn authorization_flags(interactive: bool) -> u32 {
 }
 
 /// The result of one PolicyKit answer. Only `authorized` approves, and
-/// `caller_present` must still hold. An unauthorized answer to a request that
-/// did not allow interaction but needs authentication is
-/// `approval_required`, a retryable result that names no denial. Every other
-/// unauthorized answer is a denial.
+/// `caller_present` must still hold. PolicyKit documents `is_challenge` as
+/// true when authentication could authorize the action but
+/// `AllowUserInteraction` was not passed or no suitable agent was available,
+/// so an unauthorized challenge means that nothing could ask, never that
+/// anyone refused: it is the retryable `approval_required`. A refusal, a
+/// dismissal or a failed authentication is not a challenge, and stays a
+/// denial.
 pub(super) fn approval_outcome(
     authorized: bool,
     challenge: bool,
-    interactive: bool,
     caller_present: bool,
 ) -> Result<(), Failure> {
-    if authorized && caller_present {
-        Ok(())
-    } else if !authorized && challenge && !interactive {
+    if authorized {
+        if caller_present {
+            Ok(())
+        } else {
+            Err(Failure::ApprovalDenied)
+        }
+    } else if challenge {
         Err(Failure::ApprovalRequired)
     } else {
         Err(Failure::ApprovalDenied)
@@ -219,7 +225,7 @@ pub(super) async fn approve(
         .body()
         .deserialize()
         .map_err(|_| Failure::ProtocolViolation)?;
-    let outcome = approval_outcome(authorized, challenge, interactive, caller.still_present());
+    let outcome = approval_outcome(authorized, challenge, caller.still_present());
     if outcome.is_err() {
         eprintln!(
             "dev-auth native approval not granted: authorized={} challenge={} dismissed={} caller_present={} interactive={}",
@@ -623,43 +629,27 @@ mod tests {
 
     #[test]
     fn an_answer_approves_only_when_policykit_authorized_it() {
-        // Without interaction a challenge is the retryable approval_required,
-        // never a grant and never a denial.
+        // A challenge means no agent could ask, with or without interaction:
+        // retryable, never a grant and never a denial.
         assert_eq!(
-            approval_outcome(false, true, false, true),
+            approval_outcome(false, true, true),
             Err(Failure::ApprovalRequired)
         );
-        // An answer that no authentication could change is a denial.
+        // A refusal, a dismissal or a failed authentication is no challenge.
         assert_eq!(
-            approval_outcome(false, false, false, true),
+            approval_outcome(false, false, true),
             Err(Failure::ApprovalDenied)
         );
-        // With interaction an unauthorized answer is the user's denial,
-        // dismissal or a failed authentication, and is never retryable.
-        for challenge in [false, true] {
-            assert_eq!(
-                approval_outcome(false, challenge, true, true),
-                Err(Failure::ApprovalDenied)
-            );
-        }
-        // Approval needs PolicyKit's authorization, whichever interaction the
-        // request had, and the caller still present.
-        for interactive in [false, true] {
-            assert_eq!(approval_outcome(true, false, interactive, true), Ok(()));
-            assert_eq!(
-                approval_outcome(true, false, interactive, false),
-                Err(Failure::ApprovalDenied)
-            );
-        }
+        // Approval needs PolicyKit's authorization and the caller present.
+        assert_eq!(approval_outcome(true, false, true), Ok(()));
+        assert_eq!(
+            approval_outcome(true, false, false),
+            Err(Failure::ApprovalDenied)
+        );
         // No combination of inputs approves an unauthorized answer.
         for challenge in [false, true] {
-            for interactive in [false, true] {
-                for present in [false, true] {
-                    assert_ne!(
-                        approval_outcome(false, challenge, interactive, present),
-                        Ok(())
-                    );
-                }
+            for present in [false, true] {
+                assert_ne!(approval_outcome(false, challenge, present), Ok(()));
             }
         }
     }

@@ -23,15 +23,17 @@ For `privilege grant request` and `privilege grant run` (also `privilege run`), 
 - the requesting process started its own terminal agent, which it does exactly when it has a usable foreground controlling terminal, as before; or
 - the caller chose the session agent explicitly.
 
-Otherwise the coordinator calls `CheckAuthorization` without `AllowUserInteraction`. PolicyKit then contacts no agent, and it answers a request that needs authentication with `is_authorized` false and `is_challenge` true. The coordinator ends the request with the retryable result `approval_required`, exit 3, `changed` false. Nothing prompted, and nothing was granted or started. An answer that is not a challenge stays `approval_denied` (exit 4), and so does every unauthorized answer to a request that allowed an agent.
+Otherwise the coordinator calls `CheckAuthorization` without `AllowUserInteraction`. PolicyKit then contacts no agent, and it answers a request that needs authentication with `is_authorized` false and `is_challenge` true. The coordinator ends the request with the retryable result `approval_required`, exit 3, `changed` false. Nothing prompted, and nothing was granted or started.
 
-A usable foreground controlling terminal means that standard input is a terminal, `/dev/tty` opens, and the terminal's foreground process group is the requester's own. A process that has terminal input but no controlling terminal, or whose terminal is in the background, has none, and gets `approval_required` instead of the former `native_unavailable` for a background terminal. The workload launch still fails as before in that case (see below).
+The same classification applies whenever PolicyKit answers an unauthorized challenge, with interaction or without. PolicyKit documents `is_challenge` as true when authentication could authorize the action but `AllowUserInteraction` was not passed or no suitable agent was available, so a challenge means that nothing could ask, never that someone refused. A `session` request on a host with no desktop agent, or over SSH without a terminal, therefore ends at once with `approval_required` too, and does not wait for the approval to time out. A refusal, a dismissal or a failed authentication is not a challenge and stays `approval_denied` (exit 4).
 
-The result carries this guidance, printed after `dev-auth: ` and part of the stable `approval_required` message:
+A usable foreground controlling terminal means that `/dev/tty` opens and its foreground process group is the requester's own. Standard input does not matter, because `pkttyagent` reads and writes `/dev/tty`: a script whose input is a pipe or a file (`curl ... | sh`, a `while read` loop, `xargs`, `cmd < file`) in an interactive foreground terminal keeps terminal approval. A process with no controlling terminal, a terminal it cannot open, or a terminal in the background has none, and gets `approval_required` instead of the former `native_unavailable` for a background terminal. The workload launch keeps its client-side rule, which starts from terminal input, and still fails as before for a background terminal (see below).
 
-> a new administrator grant requires approval from a terminal; approve from a terminal, or run the script under `dev-auth privilege run --duration D -- INTERPRETER SCRIPT` started from a terminal, or pass --approval-agent session to allow the desktop approval agent
+The guidance follows the cause. For a request with no terminal, the stable `approval_required` message is printed after `dev-auth: `:
 
-`--non-interactive` returns the same result before anything connects, so it carries the same guidance.
+> a new administrator grant requires approval from a terminal; approve from a terminal, or, if your grant policy allows the command scope, run the script under `dev-auth privilege run --duration D -- INTERPRETER SCRIPT` started from a terminal, or pass --approval-agent session to allow the desktop approval agent
+
+`privilege run` needs the `command` scope in the account's grant policy, so the advice is conditional. A request that chose `session` and still got `approval_required` found no agent that could answer, and is told that, without advice to choose `session`. `--non-interactive` returns before anything connects and says what it does: it never asks for approval, and the way forward is to rerun without it from a terminal. The JSON result is the same `approval_required` in all three cases.
 
 ### The opt-in is `--approval-agent terminal|session`
 
@@ -69,7 +71,12 @@ Not changed:
 
 ### Compatibility
 
-The coordinator and the client move together through signed setup, which restarts the coordinator. Both directions of a skew fail closed. An older client sends no offer, so a new coordinator gives its request no interaction, and the request ends with `approval_required` even from a terminal, until the client is upgraded. A new client that sends a non-default offer to an older coordinator is rejected by that coordinator's strict frame decoding. The setup upgrade of the executable replaces both, so the window ends with the apply.
+The coordinator's greeting changes from `DVPRIV1` to `DVPRIV2`, so each side refuses the other explicitly before any request or agent exists. The reason is that the released 0.5.6 coordinator decodes a frame strictly, always allows PolicyKit interaction, and would treat a new client's frame without an offer exactly like an old one: a terminal-less request would then show the desktop dialog this record removes, and a request with a terminal agent would fail to decode.
+
+- A new client that reads `DVPRIV1`, or any other `DVPRIV` greeting but its own, ends with `incompatible_service`, exit 3, `changed` false, and the message "the administrator service and this dev-auth executable are different releases; rerun product setup, or restart dev-auth-grants.service, so that both match". It sends nothing and starts no terminal agent.
+- A 0.5.6 client that reads `DVPRIV2` cannot name the cause. It refuses the greeting as a framing failure, `protocol_violation`, exit 4, and sends nothing. The remedy is the same.
+
+The greeting covers every request on the control socket, so workload launches and launch activation are refused across a skew as well. That is deliberate: a mixed pair has no verified behavior, and fail-closed here costs a rerun of setup or a restart of the coordinator, which happens when the executable is replaced outside setup (ADR 0144) or when a development build talks to an installed coordinator. A signed setup upgrade replaces the executable and restarts the coordinator, which ends the skew. The sudo plugin's own greeting, `DVSUDO1`, is separate and does not change.
 
 ### Scripts
 
@@ -80,10 +87,11 @@ A script that needs administrator authority starts from a terminal under one app
 The hermetic tests take their expected values from this record and need no root, PolicyKit, D-Bus or desktop:
 
 - the table of offers: `terminal` without an agent and the absent offer allow no interaction; a terminal agent, `session`, or both allow it; a workload launch always allows it;
-- the PolicyKit flag value 0 without interaction and 1 with it, and the outcome for each answer: a challenge without interaction is `approval_required`, no unauthorized answer succeeds for any combination of the offer, the challenge and the caller's presence;
-- the frames the client builds for each choice, decoded and judged by the coordinator's own functions, a default offer's absence from the wire, a launch frame that does not depend on the agent, and the refusal of an offer on every other operation;
-- a process on a terminal that is not in the foreground, in a real pseudo-terminal session, gets no agent for an administrator request and the unchanged failure for a launch;
-- the `approval_required` result: `error_kind`, exit 3, `changed` false and each part of the guidance;
+- the PolicyKit flag value 0 without interaction and 1 with it, and the outcome for each answer: a challenge is `approval_required`, a non-challenge refusal is `approval_denied`, and no unauthorized answer succeeds for any combination of the challenge and the caller's presence;
+- the frames the client builds for each choice, decoded and judged by the coordinator's own functions through to the PolicyKit flag value, a default offer's absence from the wire, a launch frame that does not depend on the agent, and the refusal of an offer on every other operation. The final call to PolicyKit, `approve`, has no seam without the system bus, and `dispatch` needs a root-bound coordinator, so the test stops at the flag value that `approve` passes unchanged;
+- the greeting: `DVPRIV2` is accepted, `DVPRIV1` and other `DVPRIV` greetings are `incompatible_service`, anything else is `protocol_violation`;
+- in real pseudo-terminal sessions: a process whose standard input is a pipe but whose controlling terminal is in the foreground has a usable terminal; a background group and a session with no controlling terminal have none; and a launch keeps its failure for a background terminal;
+- the `approval_required` result: `error_kind`, exit 3, `changed` false, the conditional `command` scope guidance, the `session` message that does not advise `session`, and the `--non-interactive` message that does not advise an agent; and the `incompatible_service` result;
 - the option on `request`, `run` and `privilege run` only, its default and values in help, its refusal on `delegate` and for unknown values, its presence in generated completions and `--non-interactive` for each value.
 
 Native acceptance remains pending: a real request from a terminal prompts there with a desktop agent running; a request from `systemd-run --user --pipe` ends with `approval_required` and shows no dialog; the same request with `--approval-agent session` shows the desktop dialog; and a workload launch from the desktop still prompts. The hermetic tests do not call PolicyKit, so they do not show how a given PolicyKit version answers a call without `AllowUserInteraction`. This record relies on its documented behavior, and the native check is what establishes it.

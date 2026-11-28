@@ -12,7 +12,20 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-pub(super) const HELLO: &[u8; 8] = b"DVPRIV1\0";
+pub(super) const HELLO: &[u8; 8] = b"DVPRIV2\0";
+
+/// Why a coordinator greeting is not this release's. The greeting precedes
+/// every request, so a coordinator of another wire version is refused before
+/// anything is sent or any agent starts (ADR 0145).
+fn hello_refusal(hello: &[u8]) -> Option<Failure> {
+    if hello == HELLO {
+        None
+    } else if hello.starts_with(b"DVPRIV") {
+        Some(Failure::IncompatibleService)
+    } else {
+        Some(Failure::ProtocolViolation)
+    }
+}
 
 /// What kind of native approval a request can wait for.
 #[derive(Clone, Copy)]
@@ -146,7 +159,10 @@ fn exchange_descriptors(
     }
     wait_readable(&socket, 10).map_err(|failure| (failure, Some(false)))?;
     let hello = receive_owned(&socket).map_err(|_| (Failure::ProtocolViolation, Some(false)))?;
-    if hello.bytes != HELLO || !hello.descriptors.is_empty() || !alive(&peer_pidfd) {
+    if let Some(failure) = hello_refusal(&hello.bytes) {
+        return Err((failure, Some(false)));
+    }
+    if !hello.descriptors.is_empty() || !alive(&peer_pidfd) {
         return Err((Failure::ProtocolViolation, Some(false)));
     }
     let agent = match approval {
@@ -267,6 +283,26 @@ fn wait_readable(fd: &impl AsFd, seconds: u32) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_coordinator_of_another_wire_version_is_refused_before_any_request() {
+        // The released 0.5.6 coordinator greets with DVPRIV1.
+        assert_eq!(HELLO, b"DVPRIV2\0");
+        assert_eq!(hello_refusal(HELLO), None);
+        assert_eq!(
+            hello_refusal(b"DVPRIV1\0"),
+            Some(Failure::IncompatibleService)
+        );
+        assert_eq!(
+            hello_refusal(b"DVPRIV3\0"),
+            Some(Failure::IncompatibleService)
+        );
+        assert_eq!(
+            hello_refusal(b"DVSUDO1\0"),
+            Some(Failure::ProtocolViolation)
+        );
+        assert_eq!(hello_refusal(b""), Some(Failure::ProtocolViolation));
+    }
 
     #[test]
     fn only_an_administrator_request_switches_frames_for_its_terminal_agent() {

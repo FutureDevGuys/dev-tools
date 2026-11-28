@@ -5562,6 +5562,15 @@ mod tests {
                     interactive,
                     "{name} {agent:?} terminal agent {terminal_agent}"
                 );
+                // The value that reaches PolicyKit's CheckAuthorization.
+                assert_eq!(
+                    super::super::approval::authorization_flags(interactive_approval(
+                        &envelope.request,
+                        &envelope.approval
+                    )),
+                    u32::from(interactive),
+                    "{name} {agent:?} terminal agent {terminal_agent}"
+                );
             }
         }
         // A frame that omits the offer, as an older client's does, asks for
@@ -5585,6 +5594,13 @@ mod tests {
         let envelope: Envelope = serde_json::from_slice(&plain).unwrap();
         assert!(approval_offer_valid(&envelope.request, &envelope.approval));
         assert!(interactive_approval(&envelope.request, &envelope.approval));
+        assert_eq!(
+            super::super::approval::authorization_flags(interactive_approval(
+                &envelope.request,
+                &envelope.approval
+            )),
+            1
+        );
 
         // Only the two administrator requests may carry an offer at all.
         let offer = ApprovalOffer::new(Session, true);
