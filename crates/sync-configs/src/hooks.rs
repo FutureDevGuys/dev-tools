@@ -128,8 +128,12 @@ pub enum HookResult {
     /// The hook wrote `changed`.
     Changed,
     /// The hook wrote anything else, or the channel was tampered with. This is
-    /// a hook protocol error; it never converts a failed hook into success.
+    /// a hook protocol error: the execution is reported with the hook's own
+    /// `on_fail` failure state, never as success.
     Invalid,
+    /// The platform offers a result channel but it could not be created, so
+    /// the hook ran without `SYNC_CONFIGS_HOOK_RESULT`.
+    Unavailable,
 }
 
 pub struct HookExecution {
@@ -144,8 +148,8 @@ impl HookExecution {
         &self.status
     }
 
-    /// The hook's self-reported outcome. Always `NotReported` unless the hook
-    /// succeeded, so a failure can never be softened by a result file.
+    /// The hook's self-reported outcome. A hook that exited non-zero is never
+    /// read, so a failure can never be softened by a result file.
     pub const fn result(&self) -> HookResult {
         self.result
     }
@@ -775,9 +779,9 @@ impl<'a> HookPlan<'a> {
         // Only user-privilege hooks get a result channel: sudo closes inherited
         // descriptors, and a path that root would write is a classic
         // symlink-redirect primitive. Privileged hooks keep reporting performed.
-        let channel = (self.context.is_some() && hook.privilege == Privilege::User)
-            .then(ResultChannel::create)
-            .flatten();
+        let offered = cfg!(unix) && self.context.is_some() && hook.privilege == Privilege::User;
+        let channel = offered.then(ResultChannel::create).flatten();
+        let unavailable = offered && channel.is_none();
         if let Some(channel) = &channel {
             environment.insert(
                 "SYNC_CONFIGS_HOOK_RESULT".into(),
@@ -806,7 +810,14 @@ impl<'a> HookPlan<'a> {
                 crate::interrupt::cancellation_flag(),
             );
             match output {
-                Ok(output) => return Ok(completed_execution(hook, output, channel.as_ref())),
+                Ok(output) => {
+                    return Ok(completed_execution(
+                        hook,
+                        output,
+                        channel.as_ref(),
+                        unavailable,
+                    ))
+                }
                 Err(source) if attempt < 4 && executable_temporarily_busy(&source) => {
                     std::thread::sleep(Duration::from_millis(2_u64 << attempt));
                     attempt += 1;
@@ -910,20 +921,29 @@ fn completed_execution(
     hook: &HookSpec<'_>,
     output: BoundedCommandOutput,
     channel: Option<&ResultChannel>,
+    unavailable: bool,
 ) -> HookExecution {
-    let state = if output.status.success() {
+    let failure_state = match hook.on_failure {
+        ScriptFailurePolicy::Abort => HookState::FailedAbort,
+        ScriptFailurePolicy::Skip => HookState::FailedSkip,
+        ScriptFailurePolicy::Continue => HookState::FailedContinue,
+    };
+    let mut state = if output.status.success() {
         HookState::Succeeded
     } else {
-        match hook.on_failure {
-            ScriptFailurePolicy::Abort => HookState::FailedAbort,
-            ScriptFailurePolicy::Skip => HookState::FailedSkip,
-            ScriptFailurePolicy::Continue => HookState::FailedContinue,
-        }
+        failure_state
     };
     let result = match channel {
         Some(channel) if state == HookState::Succeeded => channel.read(),
+        _ if unavailable => HookResult::Unavailable,
         _ => HookResult::NotReported,
     };
+    // A protocol error has the severity of a hook failure under the hook's own
+    // `on_fail` policy (continue is informational; skip and abort act as for a
+    // failure), so it is never harsher than the hook actually failing.
+    if result == HookResult::Invalid {
+        state = failure_state;
+    }
     HookExecution {
         status: HookStatus {
             phase: hook.phase,
@@ -937,6 +957,7 @@ fn completed_execution(
 }
 
 /// Largest result file read back. The accepted tokens are far shorter.
+#[cfg(unix)]
 const RESULT_READ_LIMIT: u64 = 64;
 
 /// Private per-invocation result path for a user hook: a fresh owner-only
@@ -1016,6 +1037,7 @@ impl ResultChannel {
 
 /// Exactly `unchanged` or `changed`, optionally followed by one newline so
 /// `echo unchanged` works. Empty means the hook reported nothing.
+#[cfg(unix)]
 fn parse_hook_result(bytes: &[u8]) -> HookResult {
     if bytes.is_empty() {
         return HookResult::NotReported;
