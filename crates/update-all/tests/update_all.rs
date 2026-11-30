@@ -127,6 +127,73 @@ fn config_init_and_strict_validate_are_idempotent_read_surfaces() {
 }
 
 #[test]
+fn config_validate_checks_discovered_catalogs_without_an_updaters_table() {
+    let home = TempDir::new().unwrap();
+    let config_root = home.path().join("config/update-all");
+    let config = config_root.join("config.toml");
+    let catalog = config_root.join("catalog.d/local/workspace.toml");
+    fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+    let query = |args: &[&str]| {
+        fixture_process(&home)
+            .env_remove("UPDATE_ALL_CONFIG")
+            .env("PATH", "")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    for config_text in [
+        None,
+        Some("[logging]\ntimestamps = false\n"),
+        Some("[logging]\ntimestamps = false\n[updaters]\n"),
+    ] {
+        if let Some(text) = config_text {
+            fs::write(&config, text).unwrap();
+        }
+
+        for schema_version in [1, 2] {
+            let supported = schema_version == 1;
+            let catalog_text = format!(
+                "schema_version = {schema_version}\n[tasks.\"local/workspace-index\"]\ncommand = \"fixture-program-never-dispatched\"\n"
+            );
+            fs::write(&catalog, &catalog_text).unwrap();
+            let inspect = query(&["runs", "inspect", "--json"]);
+            assert_eq!(
+                inspect.status.code(),
+                Some(if supported { 0 } else { 3 }),
+                "runtime catalog: {inspect:?}"
+            );
+
+            for strict in [false, true] {
+                let mut args = vec!["config", "validate"];
+                if strict {
+                    args.push("--strict");
+                }
+                let checked = query(&args);
+                assert_eq!(
+                    checked.status.code(),
+                    inspect.status.code(),
+                    "config={config_text:?}, schema_version={schema_version}, strict={strict}: {checked:?}"
+                );
+                if supported {
+                    assert!(String::from_utf8_lossy(&checked.stdout).contains("Config OK"));
+                } else {
+                    assert!(checked.stdout.is_empty(), "{checked:?}");
+                    let error = String::from_utf8_lossy(&checked.stderr);
+                    assert!(error.contains("workspace.toml"), "{error}");
+                    assert!(error.contains("schema_version=2 is unsupported"), "{error}");
+                }
+            }
+            assert_eq!(fs::read_to_string(&catalog).unwrap(), catalog_text);
+            assert_eq!(fs::read_to_string(&config).ok().as_deref(), config_text);
+        }
+    }
+
+    assert!(!home.path().join("state").exists());
+    assert!(!config_root.join("runs").exists());
+}
+
+#[test]
 fn config_validate_checks_async_jobs_without_creating_run_state() {
     let home = TempDir::new().unwrap();
     let config = home.path().join("update-all.toml");

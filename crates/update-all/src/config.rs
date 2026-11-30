@@ -1949,6 +1949,8 @@ pub fn validate_config(path: Option<PathBuf>, strict: bool) -> Result<ConfigVali
     let resolved = resolve_config_path(path)?;
 
     let Some(cfg_path) = resolved.clone() else {
+        // Runtime defaults still discover user catalogs without a primary config.
+        parse_custom_tasks(collect_updater_task_configs(None, None, None)?)?;
         return Ok(ConfigValidationReport {
             path: None,
             warnings: vec!["no config file found; using runtime defaults".to_string()],
@@ -2003,10 +2005,9 @@ pub fn validate_config(path: Option<PathBuf>, strict: bool) -> Result<ConfigVali
         parse_parallel_job_count(jobs).context("validate engine.jobs")?;
     }
 
-    if let Some(up) = parsed.updaters {
-        let tasks = collect_updater_task_configs(Some(&cfg_path), up.catalogs, up.tasks)?;
-        parse_custom_tasks(tasks)?;
-    }
+    let up = parsed.updaters.unwrap_or_default();
+    let tasks = collect_updater_task_configs(Some(&cfg_path), up.catalogs, up.tasks)?;
+    parse_custom_tasks(tasks)?;
 
     if let Some(bootstrap) = parsed.bootstrap {
         if let Some(foundations) = bootstrap.windows_foundations {
