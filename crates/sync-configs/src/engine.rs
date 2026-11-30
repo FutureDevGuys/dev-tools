@@ -19,7 +19,8 @@ use crate::filesystem::{
     ExpansionOptions, ManagedPathPolicy,
 };
 use crate::hooks::{
-    EntryConvergence, HookDecision, HookPlan, HookRunMode, HookShell, HookState, PostHookDecision,
+    EntryConvergence, HookDecision, HookPlan, HookResult, HookRunMode, HookShell, HookState,
+    PostHookDecision,
 };
 use crate::interrupt::Interrupted;
 use crate::manifest::{
@@ -517,14 +518,19 @@ fn converge(cli: &Cli, loaded: LoadedRequest, run_id: Option<&str>) -> Result<Re
             }
             (_, HookState::FailedContinue) => Status::Info,
             (_, HookState::Planned) => Status::Info,
-            (_, HookState::Succeeded) => Status::Performed,
+            (_, HookState::Succeeded) => succeeded_hook_status(execution.result()),
             (_, HookState::FailedAbort | HookState::FailedSkip) => Status::ScriptError,
         };
         report.records.push(Record {
             status: record_status,
             scope: pre.entry.scope_label(),
             name: pre.entry.name.clone(),
-            message: hook_message("pre_script", status.state, status.exit_code),
+            message: hook_message(
+                "pre_script",
+                status.state,
+                status.exit_code,
+                execution.result(),
+            ),
             output: combined_hook_output(&execution),
         });
     }
@@ -781,13 +787,18 @@ fn converge(cli: &Cli, loaded: LoadedRequest, run_id: Option<&str>) -> Result<Re
             (_, HookState::FailedSkip | HookState::FailedContinue | HookState::Planned) => {
                 Status::Info
             }
-            (_, HookState::Succeeded) => Status::Performed,
+            (_, HookState::Succeeded) => succeeded_hook_status(post.execution.result()),
         };
         report.records.push(Record {
             status: record_status,
             scope: post.entry.scope_label(),
             name: post.entry.name.clone(),
-            message: hook_message("post_script", state, post.execution.status().exit_code),
+            message: hook_message(
+                "post_script",
+                state,
+                post.execution.status().exit_code,
+                post.execution.result(),
+            ),
             output: combined_hook_output(&post.execution),
         });
     }
@@ -1111,10 +1122,31 @@ fn filesystem_message(status: EntryStatus, dry_run: bool) -> String {
     .to_owned()
 }
 
-fn hook_message(phase: &str, state: HookState, exit_code: Option<i32>) -> String {
+/// A succeeded hook is performed unless it reported `unchanged` (up to date)
+/// or broke the result protocol (script error; the hook itself still ran).
+fn succeeded_hook_status(result: HookResult) -> Status {
+    match result {
+        HookResult::Unchanged => Status::UpToDate,
+        HookResult::Invalid => Status::ScriptError,
+        HookResult::NotReported | HookResult::Changed => Status::Performed,
+    }
+}
+
+fn hook_message(
+    phase: &str,
+    state: HookState,
+    exit_code: Option<i32>,
+    result: HookResult,
+) -> String {
     match state {
         HookState::Planned => format!("{phase} planned"),
-        HookState::Succeeded => format!("{phase} completed"),
+        HookState::Succeeded => match result {
+            HookResult::Unchanged => format!("{phase} completed (unchanged)"),
+            HookResult::Invalid => format!(
+                "{phase} completed but wrote an invalid SYNC_CONFIGS_HOOK_RESULT (hook protocol error)"
+            ),
+            HookResult::NotReported | HookResult::Changed => format!("{phase} completed"),
+        },
         HookState::FailedAbort => format!(
             "{phase} failed (exit {}, on_fail=abort)",
             exit_code.unwrap_or(-1)

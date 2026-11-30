@@ -168,6 +168,22 @@ Every executed manifest pre/post hook receives this additive public contract. Co
 | `SYNC_CONFIGS_ENTRY_MODE` | `symlink`, `copy`, `json_overlay`, or `toml_overlay` |
 | `SYNC_CONFIGS_ENTRY_PROFILES` | Entry-declared profiles, comma-separated |
 | `SYNC_CONFIGS_ENTRY_CONVERGENCE` | Post-only: `changed` or `up_to_date`; absent in pre-hooks |
+| `SYNC_CONFIGS_HOOK_RESULT` | Optional, user-privilege hooks on Unix only: absolute path of a private result file (see below); absent for `sudo` hooks, in dry-run and validation |
+
+#### Reporting that a hook changed nothing
+
+A hook that reconciles state and usually changes nothing can say so. Before each user-privilege hook runs, `sync-configs` creates a fresh directory that only the invoking user can use, holding one empty owner-only file, and passes its path as `SYNC_CONFIGS_HOOK_RESULT`. The hook may write exactly `unchanged` or `changed`, optionally followed by one newline. The file and directory are removed after the hook exits, and the file is read back without following symbolic links, only if it is a regular file owned by the invoking user, and only up to 64 bytes.
+
+| Hook outcome | Record | Counts as |
+| --- | --- | --- |
+| exits 0 and writes `unchanged` | `<phase> completed (unchanged)` | up to date |
+| exits 0 and writes `changed` or nothing | `<phase> completed` | performed (the behavior before this variable existed) |
+| exits 0 and writes anything else, or replaces the file with a link or non-regular file | `<phase> completed but wrote an invalid SYNC_CONFIGS_HOOK_RESULT (hook protocol error)` | script error; exit code 1 |
+| exits non-zero | existing failure record and `on_fail` handling | result file is ignored; a failed hook is never reported as success |
+
+The hook still ran, so a protocol error does not skip the entry or abort the run; it only reports the broken contract. Hooks that do not use the variable are unaffected. This is an additive feature of hook API 1, so the version stays `1`; hooks should treat an unset variable as "no channel". Dry-run and validation execute no hooks and are unchanged.
+
+Privileged (`sudo`) hooks do not receive the variable and keep reporting `performed`. `sudo` closes inherited descriptors by default, and a path that a root process writes in a directory the unprivileged hook can modify would let the hook redirect a root write through a link it controls. A privileged hook that wants a quiet no-op should split its check into an unprivileged hook. Platforms without the link-safe private file implementation (non-Unix) never offer the variable. Hook stdout and stderr handling is unchanged.
 
 The environment describes the selected manifest entry, not each recursively expanded child. Relative target resolution retains the engine's caller-directory semantics even when the hook's working directory is elsewhere.
 

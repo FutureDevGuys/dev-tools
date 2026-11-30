@@ -1029,3 +1029,140 @@ fn hook_phase_and_progress_names_are_stable_public_tokens() {
         Path::new("/bin/sh")
     );
 }
+
+fn run_result_hook(
+    root: &Path,
+    privilege: &str,
+    command: &str,
+    mode: HookRunMode,
+) -> sync_configs::hooks::HookExecution {
+    let manifest = load(
+        root,
+        &format!(
+            "entries:\n  - name: result\n    source: ./source\n    target: ./target\n    mode: copy\n    post_script: {command:?}\n    post_script_privilege: {privilege}\n    post_script_on_fail: abort\n"
+        ),
+    );
+    let (sudo, _) = forwarding_sudo(root);
+    let session = PrivilegeSession::new_authenticated_injected_sudo_for_test(sudo).unwrap();
+    let plan = HookPlan::prepare(
+        manifest.entries.iter(),
+        root,
+        HookShell::current().unwrap(),
+        mode,
+    )
+    .unwrap()
+    .with_context(HookContext::new(
+        manifest.path.clone(),
+        &[],
+        None,
+        path_context(root),
+    ));
+    let mut records = plan
+        .run_post_hooks(Some(&session), |_| EntryConvergence::UpToDate)
+        .unwrap();
+    records.remove(0).execution
+}
+
+#[test]
+fn hook_result_channel_is_private_fresh_and_interpreted_exactly() {
+    use sync_configs::hooks::HookResult;
+    let cases = [
+        (
+            "printf unchanged > \"$SYNC_CONFIGS_HOOK_RESULT\"",
+            HookResult::Unchanged,
+        ),
+        (
+            "echo unchanged > \"$SYNC_CONFIGS_HOOK_RESULT\"",
+            HookResult::Unchanged,
+        ),
+        (
+            "printf changed > \"$SYNC_CONFIGS_HOOK_RESULT\"",
+            HookResult::Changed,
+        ),
+        (":", HookResult::NotReported),
+        (
+            "printf '' > \"$SYNC_CONFIGS_HOOK_RESULT\"",
+            HookResult::NotReported,
+        ),
+        ("rm \"$SYNC_CONFIGS_HOOK_RESULT\"", HookResult::NotReported),
+        (
+            "echo Unchanged > \"$SYNC_CONFIGS_HOOK_RESULT\"",
+            HookResult::Invalid,
+        ),
+        (
+            "printf 'unchanged\\n\\n' > \"$SYNC_CONFIGS_HOOK_RESULT\"",
+            HookResult::Invalid,
+        ),
+        (
+            "printf ' changed' > \"$SYNC_CONFIGS_HOOK_RESULT\"",
+            HookResult::Invalid,
+        ),
+        (
+            "printf 'unchanged x' > \"$SYNC_CONFIGS_HOOK_RESULT\"",
+            HookResult::Invalid,
+        ),
+        (
+            "head -c 4096 /dev/zero > \"$SYNC_CONFIGS_HOOK_RESULT\"",
+            HookResult::Invalid,
+        ),
+        (
+            "rm \"$SYNC_CONFIGS_HOOK_RESULT\"; ln -s /etc/hostname \"$SYNC_CONFIGS_HOOK_RESULT\"",
+            HookResult::Invalid,
+        ),
+        (
+            "rm \"$SYNC_CONFIGS_HOOK_RESULT\"; mkdir \"$SYNC_CONFIGS_HOOK_RESULT\"",
+            HookResult::Invalid,
+        ),
+    ];
+    for (command, expected) in cases {
+        let root = TempDir::new().unwrap();
+        let execution = run_result_hook(root.path(), "user", command, HookRunMode::Apply);
+        assert_eq!(execution.status().state, HookState::Succeeded, "{command}");
+        assert_eq!(execution.result(), expected, "{command}");
+    }
+
+    // Failure is never softened or re-labelled by what the hook wrote.
+    for command in [
+        "printf unchanged > \"$SYNC_CONFIGS_HOOK_RESULT\"; exit 3",
+        "printf junk > \"$SYNC_CONFIGS_HOOK_RESULT\"; exit 3",
+    ] {
+        let root = TempDir::new().unwrap();
+        let execution = run_result_hook(root.path(), "user", command, HookRunMode::Apply);
+        assert_eq!(execution.status().state, HookState::FailedAbort);
+        assert_eq!(execution.result(), HookResult::NotReported);
+    }
+
+    // Owner-only file in a fresh owner-only directory, removed afterwards.
+    let root = TempDir::new().unwrap();
+    let probe = "p=$SYNC_CONFIGS_HOOK_RESULT; echo \"$p $(stat -c '%a' \"$p\") $(stat -c '%a' \"$(dirname \"$p\")\")\"";
+    let first = run_result_hook(root.path(), "user", probe, HookRunMode::Apply);
+    let second = run_result_hook(root.path(), "user", probe, HookRunMode::Apply);
+    let parse = |execution: &sync_configs::hooks::HookExecution| {
+        let text = String::from_utf8(execution.stdout().to_vec()).unwrap();
+        let fields: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
+        (fields[0].clone(), fields[1].clone(), fields[2].clone())
+    };
+    let (first_path, file_mode, dir_mode) = parse(&first);
+    let (second_path, _, _) = parse(&second);
+    assert_eq!((file_mode.as_str(), dir_mode.as_str()), ("600", "700"));
+    assert_ne!(first_path, second_path);
+    assert!(!Path::new(&first_path).exists());
+}
+
+#[test]
+fn privileged_and_planned_hooks_get_no_result_channel() {
+    use sync_configs::hooks::HookResult;
+    let root = TempDir::new().unwrap();
+    let sudo = run_result_hook(
+        root.path(),
+        "sudo",
+        "printf %s \"${SYNC_CONFIGS_HOOK_RESULT-unset}\"",
+        HookRunMode::Apply,
+    );
+    assert_eq!(sudo.stdout(), b"unset");
+    assert_eq!(sudo.result(), HookResult::NotReported);
+
+    let dry = run_result_hook(root.path(), "user", "exit 1", HookRunMode::DryRun);
+    assert_eq!(dry.status().state, HookState::Planned);
+    assert_eq!(dry.result(), HookResult::NotReported);
+}

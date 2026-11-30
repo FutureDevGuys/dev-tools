@@ -117,8 +117,24 @@ pub struct HookProgress {
     pub state: HookProgressState,
 }
 
+/// What a successfully exited hook reported through `SYNC_CONFIGS_HOOK_RESULT`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HookResult {
+    /// No channel was offered, or the hook wrote nothing: the hook is assumed
+    /// to have performed work, exactly as before the channel existed.
+    NotReported,
+    /// The hook wrote `unchanged`: it checked state and changed nothing.
+    Unchanged,
+    /// The hook wrote `changed`.
+    Changed,
+    /// The hook wrote anything else, or the channel was tampered with. This is
+    /// a hook protocol error; it never converts a failed hook into success.
+    Invalid,
+}
+
 pub struct HookExecution {
     status: HookStatus,
+    result: HookResult,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
 }
@@ -126,6 +142,12 @@ pub struct HookExecution {
 impl HookExecution {
     pub fn status(&self) -> &HookStatus {
         &self.status
+    }
+
+    /// The hook's self-reported outcome. Always `NotReported` unless the hook
+    /// succeeded, so a failure can never be softened by a result file.
+    pub const fn result(&self) -> HookResult {
+        self.result
     }
 
     /// Captured bytes are returned only to the immediate caller. This module
@@ -393,6 +415,7 @@ const CONTRACT_KEYS: &[&str] = &[
     "SYNC_CONFIGS_RUN_ID",
     "SYNC_CONFIGS_HOOK_PHASE",
     "SYNC_CONFIGS_HOOK_PRIVILEGE",
+    "SYNC_CONFIGS_HOOK_RESULT",
     "SYNC_CONFIGS_ENTRY_NAME",
     "SYNC_CONFIGS_ENTRY_SCOPE",
     "SYNC_CONFIGS_ENTRY_SOURCE",
@@ -748,7 +771,19 @@ impl<'a> HookPlan<'a> {
         session: Option<&PrivilegeSession>,
         convergence: Option<EntryConvergence>,
     ) -> Result<HookExecution, HookError> {
-        let environment = self.execution_environment(hook, convergence);
+        let mut environment = self.execution_environment(hook, convergence);
+        // Only user-privilege hooks get a result channel: sudo closes inherited
+        // descriptors, and a path that root would write is a classic
+        // symlink-redirect primitive. Privileged hooks keep reporting performed.
+        let channel = (self.context.is_some() && hook.privilege == Privilege::User)
+            .then(ResultChannel::create)
+            .flatten();
+        if let Some(channel) = &channel {
+            environment.insert(
+                "SYNC_CONFIGS_HOOK_RESULT".into(),
+                channel.path.as_os_str().to_owned(),
+            );
+        }
         // Linux can briefly return ETXTBSY for a newly replaced executable
         // while an older mapping is being released. Rebuild the exact command
         // and retry only that transient kernel condition; every other spawn
@@ -771,7 +806,7 @@ impl<'a> HookPlan<'a> {
                 crate::interrupt::cancellation_flag(),
             );
             match output {
-                Ok(output) => return Ok(completed_execution(hook, output)),
+                Ok(output) => return Ok(completed_execution(hook, output, channel.as_ref())),
                 Err(source) if attempt < 4 && executable_temporarily_busy(&source) => {
                     std::thread::sleep(Duration::from_millis(2_u64 << attempt));
                     attempt += 1;
@@ -865,12 +900,17 @@ fn planned_execution(phase: HookPhase) -> HookExecution {
             state: HookState::Planned,
             exit_code: None,
         },
+        result: HookResult::NotReported,
         stdout: Vec::new(),
         stderr: Vec::new(),
     }
 }
 
-fn completed_execution(hook: &HookSpec<'_>, output: BoundedCommandOutput) -> HookExecution {
+fn completed_execution(
+    hook: &HookSpec<'_>,
+    output: BoundedCommandOutput,
+    channel: Option<&ResultChannel>,
+) -> HookExecution {
     let state = if output.status.success() {
         HookState::Succeeded
     } else {
@@ -880,14 +920,110 @@ fn completed_execution(hook: &HookSpec<'_>, output: BoundedCommandOutput) -> Hoo
             ScriptFailurePolicy::Continue => HookState::FailedContinue,
         }
     };
+    let result = match channel {
+        Some(channel) if state == HookState::Succeeded => channel.read(),
+        _ => HookResult::NotReported,
+    };
     HookExecution {
         status: HookStatus {
             phase: hook.phase,
             state,
             exit_code: output.status.code(),
         },
+        result,
         stdout: output.stdout,
         stderr: output.stderr,
+    }
+}
+
+/// Largest result file read back. The accepted tokens are far shorter.
+const RESULT_READ_LIMIT: u64 = 64;
+
+/// Private per-invocation result path for a user hook: a fresh owner-only
+/// directory holding one owner-only file created exclusively without following
+/// links. Dropping it removes the directory.
+struct ResultChannel {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+}
+
+impl ResultChannel {
+    #[cfg(unix)]
+    fn create() -> Option<Self> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let dir = tempfile::Builder::new()
+            .prefix("sync-configs-hook-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .ok()?;
+        let path = dir.path().join("result");
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .ok()?;
+        Some(Self { _dir: dir, path })
+    }
+
+    /// Hook results are unsupported where link-safe private files are not
+    /// implemented; such hooks keep reporting performed.
+    #[cfg(not(unix))]
+    fn create() -> Option<Self> {
+        None
+    }
+
+    #[cfg(unix)]
+    fn read(&self) -> HookResult {
+        use std::io::Read as _;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.path)
+        {
+            Ok(file) => file,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                return HookResult::NotReported;
+            }
+            Err(_) => return HookResult::Invalid,
+        };
+        let Ok(metadata) = file.metadata() else {
+            return HookResult::Invalid;
+        };
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+            return HookResult::Invalid;
+        }
+        let mut bytes = Vec::new();
+        if file
+            .take(RESULT_READ_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > RESULT_READ_LIMIT
+        {
+            return HookResult::Invalid;
+        }
+        parse_hook_result(&bytes)
+    }
+
+    #[cfg(not(unix))]
+    fn read(&self) -> HookResult {
+        HookResult::NotReported
+    }
+}
+
+/// Exactly `unchanged` or `changed`, optionally followed by one newline so
+/// `echo unchanged` works. Empty means the hook reported nothing.
+fn parse_hook_result(bytes: &[u8]) -> HookResult {
+    if bytes.is_empty() {
+        return HookResult::NotReported;
+    }
+    match bytes.strip_suffix(b"\n").unwrap_or(bytes) {
+        b"unchanged" => HookResult::Unchanged,
+        b"changed" => HookResult::Changed,
+        _ => HookResult::Invalid,
     }
 }
 
