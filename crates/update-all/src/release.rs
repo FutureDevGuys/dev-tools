@@ -2133,6 +2133,7 @@ impl Paths {
                 .unwrap_or_else(|| home.join("AppData/Local"))
         } else {
             env::var_os("XDG_STATE_HOME")
+                .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".local/state"))
         };
