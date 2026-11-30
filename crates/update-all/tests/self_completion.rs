@@ -4,6 +4,27 @@ use std::path::Path;
 use std::time::Duration;
 
 #[test]
+fn managed_completion_help_refreshes_the_active_snapshot_each_startup() {
+    let root = tempfile::tempdir().unwrap();
+    for subcommand in ["sync", "init"] {
+        let output = Command::new(assert_cmd::cargo::cargo_bin!("update-all"))
+            .env_clear()
+            .current_dir(root.path())
+            .args(["completions", subcommand, "--help"])
+            .timeout(Duration::from_secs(5))
+            .assert()
+            .success()
+            .stderr("");
+        let help = std::str::from_utf8(&output.get_output().stdout).unwrap();
+        assert!(help.contains("at every shell startup"), "{help}");
+        assert!(help.contains("immutable snapshot"), "{help}");
+        assert!(help.contains("Do not paste"), "{help}");
+        assert!(!help.contains("add its printed line"), "{help}");
+    }
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn self_completion_bash_resolves_hyphenated_subcommand() {
     if !Path::new("/usr/bin/bash").is_file() {
         return;
