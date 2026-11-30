@@ -155,12 +155,7 @@ pub(crate) fn prune_runs(
         {
             continue;
         }
-        let metadata_path = path.join("run-meta.json");
-        let Ok(raw) = fs::read(&metadata_path) else {
-            retained.push(path_file_name(&path));
-            continue;
-        };
-        let Ok(run_metadata) = serde_json::from_slice::<RunMetadata>(&raw) else {
+        let (Some(run_metadata), _) = read_run_metadata(&path) else {
             retained.push(path_file_name(&path));
             continue;
         };
@@ -722,7 +717,8 @@ fn read_run_metadata(path: &Path) -> (Option<RunMetadata>, RunArtifactStatus) {
     {
         return (None, RunArtifactStatus::Unsupported);
     }
-    let Ok(metadata) = serde_json::from_value::<RunMetadata>(value) else {
+    // A Value collapses duplicate keys; preserve the typed record's duplicate-field rejection.
+    let Ok(metadata) = serde_json::from_slice::<RunMetadata>(&bytes) else {
         return (None, RunArtifactStatus::Malformed);
     };
     if metadata.run_id.is_empty()
