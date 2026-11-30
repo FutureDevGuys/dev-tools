@@ -88,7 +88,10 @@ unreadable, unsafe, oversized and unsupported evidence. Unknown facts are null.
 `evidence_status: available` means the two artifacts are readable and supported,
 not that the run completed or packages are healthy; journal consistency is not
 checked. Human inspection shows the recorded metadata status, escapes directory
-names and uses `?` for unknown counts.
+names and uses `?` for unknown counts. JSON `path` is display text, as in
+`restore` and `resume`. If a native path cannot be represented verbatim in
+UTF-8, the report uses replacement characters; use a recorded run UUID rather
+than the displayed path for an exact inspection.
 
 `restore` and `resume` also use null task/issue counts (rather than misleading
 zero) for unavailable final evidence. Healthy legacy results remain equivalent.
