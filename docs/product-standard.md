@@ -20,7 +20,9 @@ Private downstream consumers may invoke public product interfaces or consume pub
 
 ## Common public interface
 
-Every public product provides the following canonical interface:
+The canonical common interface is required for public products. Adoption is
+tracked per product; use the product documentation and your installed release's
+help to see which commands it provides.
 
 ```text
 <tool> --version
@@ -35,6 +37,11 @@ Every public product provides the following canonical interface:
 ```
 
 `--version` emits one stable `NAME MAJOR.MINOR.PATCH` line. `build-info --json` identifies the product, version, source commit, dirty state, build target, profile, and reproducible build timestamp. `doctor` is local, read-only, and network-free.
+
+Update All does not expose a `doctor` command. Use `update-all build-info --json`
+to identify the running binary and, on Linux, `update-all update status --json`
+to inspect the local installation and cached release evidence. Neither is a
+general system health check. See [Update All's diagnostics](update-all.md).
 
 `update status` is local-only and evaluates authenticated cached release evidence. Evidence older than 24 hours produces `unknown`, never `current`. `update check` is the explicit network boundary and refreshes authenticated cache state. `update install` opts an explicitly downloaded product into its supported managed layout. `update apply` updates an existing managed installation. `update rollback` is network-free and activates only an authenticated receipt-owned retained version. `--offline` prohibits network access and accepts only authenticated cached artifacts.
 
