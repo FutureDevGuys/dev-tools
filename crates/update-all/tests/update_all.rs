@@ -127,6 +127,56 @@ fn config_init_and_strict_validate_are_idempotent_read_surfaces() {
 }
 
 #[test]
+fn config_validate_checks_async_jobs_without_creating_run_state() {
+    let home = TempDir::new().unwrap();
+    let config = home.path().join("update-all.toml");
+    for strict in [false, true] {
+        for (mode, jobs, valid) in [
+            ("", "0", false),
+            ("mode = \"async\"\n", "many", false),
+            ("mode = \"async\"\n", "-2", false),
+            (
+                "mode = \"async\"\n",
+                "9999999999999999999999999999999",
+                false,
+            ),
+            ("mode = \"async\"\n", "  AuTo  ", true),
+            ("mode = \"async\"\n", "", true),
+            ("mode = \"async\"\n", "3", true),
+            ("mode = \"sync\"\n", "unused", true),
+        ] {
+            let input = format!("[engine]\n{mode}jobs = {jobs:?}\n");
+            fs::write(&config, &input).unwrap();
+            let mut cmd = command(&home);
+            // Running the selected file and validating it are different operations.
+            cmd.env("UPDATE_ALL_JOBS", if valid { "nonsense" } else { "2" })
+                .env(
+                    "UPDATE_ALL_ENGINE_MODE",
+                    if valid { "async" } else { "sync" },
+                )
+                .args(["config", "validate", "--path"])
+                .arg(&config);
+            if strict {
+                cmd.arg("--strict");
+            }
+            if valid {
+                cmd.assert()
+                    .success()
+                    .stdout(predicate::str::contains("Config OK"));
+            } else {
+                cmd.assert()
+                    .code(3)
+                    .stdout(predicate::str::is_empty())
+                    .stderr(predicate::str::contains("engine.jobs"))
+                    .stderr(predicate::str::contains("invalid jobs value"));
+            }
+            assert_eq!(fs::read_to_string(&config).unwrap(), input);
+            assert_eq!(fs::read_dir(home.path()).unwrap().count(), 1);
+        }
+    }
+}
+
+#[test]
 fn external_catalog_namespace_is_loaded_without_a_checkout() {
     let home = TempDir::new().unwrap();
     let config_dir = home.path().join("config/update-all");
@@ -788,6 +838,113 @@ fn invalid_selector_and_jobs_terminalize_created_run_once() {
                 .count(),
             1
         );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn async_jobs_share_preflight_syntax_without_changing_scheduler_overrides() {
+    for (configured, environment, cli, engine, failure, expected_request) in [
+        ("0", None, None, None, Some("invalid jobs value '0'"), None),
+        (
+            "many",
+            None,
+            None,
+            None,
+            Some("invalid jobs value 'many'"),
+            None,
+        ),
+        (
+            "-2",
+            None,
+            None,
+            None,
+            Some("invalid jobs value '-2'"),
+            None,
+        ),
+        (
+            "9999999999999999999999999999999",
+            None,
+            None,
+            None,
+            Some("invalid jobs value"),
+            None,
+        ),
+        ("  AuTo  ", None, None, None, None, Some("  AuTo  ")),
+        ("", None, None, None, None, Some("")),
+        ("3", None, None, None, None, Some("3")),
+        ("0", Some("2"), None, None, None, Some("2")),
+        ("0", Some("nonsense"), Some("1"), None, None, Some("1")),
+        (
+            "2",
+            Some("0"),
+            None,
+            None,
+            Some("invalid jobs value '0'"),
+            None,
+        ),
+        ("nonsense", None, None, Some("sync"), None, Some("1")),
+    ] {
+        let home = TempDir::new().unwrap();
+        let config_dir = home.path().join("config/update-all");
+        let catalog_dir = config_dir.join("catalog.d/local");
+        let bin = home.path().join("bin");
+        fs::create_dir_all(&catalog_dir).unwrap();
+        fs::create_dir(&bin).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", bin.join("sh")).unwrap();
+        let config = config_dir.join("config.toml");
+        fs::write(
+            &config,
+            format!("[engine]\nmode = \"async\"\njobs = {configured:?}\n"),
+        )
+        .unwrap();
+        fs::write(
+            catalog_dir.join("jobs.toml"),
+            r#"
+[tasks."local/jobs-probe"]
+label = "Jobs probe"
+category = "maintenance"
+os = ["linux", "macos"]
+detect_mode = "command_available"
+command = "sh"
+args = ["-c", "printf x > ran"]
+policy_key = "tool_update"
+"#,
+        )
+        .unwrap();
+        let mut cmd = command(&home);
+        cmd.current_dir(home.path())
+            .env("PATH", bin)
+            .env_remove("UPDATE_ALL_JOBS")
+            .env_remove("UPDATE_ALL_ENGINE_MODE")
+            .arg("--config")
+            .arg(config)
+            .args(["--plain", "--only", "local/jobs-probe"]);
+        if let Some(value) = environment {
+            cmd.env("UPDATE_ALL_JOBS", value);
+        }
+        if let Some(value) = cli {
+            cmd.args(["--jobs", value]);
+        }
+        if let Some(value) = engine {
+            cmd.args(["--engine-mode", value]);
+        }
+        let output = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let marker = home.path().join("ran");
+        if let Some(failure) = failure {
+            assert_eq!(output.status.code(), Some(1), "{configured:?}: {stdout}");
+            assert!(stderr.contains(failure), "{configured:?}: {stderr}");
+            assert!(!marker.exists(), "{configured:?}: {stdout}");
+        } else {
+            assert!(output.status.success(), "{configured:?}: {stderr}");
+            assert!(
+                stdout.contains(&format!("jobs={}=>1", expected_request.unwrap())),
+                "{configured:?}: {stdout}"
+            );
+            assert_eq!(fs::read(&marker).unwrap(), b"x", "{configured:?}: {stdout}");
+        }
     }
 }
 

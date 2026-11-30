@@ -5,10 +5,11 @@ pub(crate) mod recovery;
 use crate::completions::{completion_sync, resolve_completion_shells, CompletionSyncArgs};
 use crate::completions::{CompletionSyncRecordStatus, CompletionSyncResult};
 use crate::config::{
-    InteractiveExecutionMode, InteractiveRuntimeConfig, NoteVerbosity, TaskPolicy,
-    UpdaterCommandCandidateConfig, UpdaterConfig, UpdaterDetectionMode, UpdaterPreCommandConfig,
-    UpdaterReportCommandConfig, UpdaterReportCommandWhen, UpdaterReportPatternConfig,
-    UpdaterScopedDeltaConfig, UpdaterStateReportPatternConfig, UpdaterTaskConfig,
+    parse_parallel_job_count, InteractiveExecutionMode, InteractiveRuntimeConfig, NoteVerbosity,
+    TaskPolicy, UpdaterCommandCandidateConfig, UpdaterConfig, UpdaterDetectionMode,
+    UpdaterPreCommandConfig, UpdaterReportCommandConfig, UpdaterReportCommandWhen,
+    UpdaterReportPatternConfig, UpdaterScopedDeltaConfig, UpdaterStateReportPatternConfig,
+    UpdaterTaskConfig,
 };
 use crate::logging::{task_file_stem, RunLogSink};
 use crate::sections::Sections;
@@ -10500,18 +10501,12 @@ fn resolve_parallel_jobs(jobs: &str, task_count: usize) -> Result<usize> {
     if task_count == 0 {
         return Ok(1);
     }
-    let jobs = jobs.trim().to_lowercase();
-    if jobs.is_empty() || jobs == "auto" {
-        let available = thread::available_parallelism().map_or(1, |n| n.get());
-        return Ok(available.max(1).min(task_count));
-    }
-    let parsed = jobs
-        .parse::<usize>()
-        .with_context(|| format!("invalid jobs value '{jobs}'; expected 'auto' or an integer"))?;
-    if parsed == 0 {
-        bail!("invalid jobs value '0'; expected 'auto' or an integer >= 1");
-    }
-    Ok(parsed.min(task_count))
+    let count = parse_parallel_job_count(jobs)?.unwrap_or_else(|| {
+        thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .max(1)
+    });
+    Ok(count.min(task_count))
 }
 
 fn print_async_task_line(label: &str, r: &TaskResult) {

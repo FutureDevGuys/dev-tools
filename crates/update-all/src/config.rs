@@ -1991,7 +1991,17 @@ pub fn validate_config(path: Option<PathBuf>, strict: bool) -> Result<ConfigVali
         }
     }
 
-    parse_core_config_values(&parsed)?;
+    let core_config = parse_core_config_values(&parsed)?;
+    // Validate the file's async job setting, not runtime CLI/environment overrides.
+    // A sync-only configuration does not use this value.
+    if let Some(jobs) = parsed
+        .engine
+        .as_ref()
+        .filter(|_| !matches!(core_config.engine_mode, Some(EngineMode::Sync)))
+        .and_then(|engine| engine.jobs.as_deref())
+    {
+        parse_parallel_job_count(jobs).context("validate engine.jobs")?;
+    }
 
     if let Some(up) = parsed.updaters {
         let tasks = collect_updater_task_configs(Some(&cfg_path), up.catalogs, up.tasks)?;
@@ -2261,6 +2271,21 @@ pub fn parse_ui_mode(s: &str) -> Option<UiMode> {
         "dashboard" => Some(UiMode::Dashboard),
         _ => None,
     }
+}
+
+/// `None` uses the available parallelism; explicit values are positive counts.
+pub(crate) fn parse_parallel_job_count(jobs: &str) -> Result<Option<usize>> {
+    let jobs = jobs.trim().to_lowercase();
+    if jobs.is_empty() || jobs == "auto" {
+        return Ok(None);
+    }
+    let count = jobs
+        .parse::<usize>()
+        .with_context(|| format!("invalid jobs value '{jobs}'; expected 'auto' or an integer"))?;
+    if count == 0 {
+        bail!("invalid jobs value '0'; expected 'auto' or an integer >= 1");
+    }
+    Ok(Some(count))
 }
 
 pub fn parse_engine_mode(s: &str) -> Option<EngineMode> {

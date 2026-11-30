@@ -19,6 +19,11 @@ or run-log creation, so no run artifact is expected. Configuration-writing
 commands such as `config init --path PATH` can still create an absent target.
 See [ADR 0042](../crates/update-all/docs/adr/0042-explicit-configuration-read-selection.md).
 
+`update-all config validate` checks the selected file's `engine.jobs` when it
+selects async (the default): use `"auto"` (or an empty string) or a quoted positive
+integer. A file selecting sync uses one worker and does not use this setting.
+Runtime `--jobs` and `UPDATE_ALL_JOBS` overrides are not part of this file check.
+
 Task policies are complete `[tasks.<key>]` tables, not field-by-field overrides.
 A table replaces the fallback policy for that key, including built-in keys.
 Omitted fields become `timeout_secs = 60`, `retries = 0`, and
