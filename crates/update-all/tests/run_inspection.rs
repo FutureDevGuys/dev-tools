@@ -1,4 +1,4 @@
-//! Read-only real executable acceptance for damaged run history.
+//! Real executable acceptance for damaged run history and retention in disposable fixtures.
 use serde_json::{json, Value};
 use std::time::Duration;
 use std::{
@@ -50,7 +50,7 @@ impl Fixture {
         {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("read-only command exceeded timeout");
+            panic!("run-history command exceeded timeout");
         }
         child.wait_with_output().unwrap()
     }
@@ -203,6 +203,72 @@ fn unsupported_and_oversized_evidence_is_unknown() {
     let out = f.run(&["runs", "inspect", "--json"]);
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["runs"][0]["run_artifact_status"], "oversized");
+}
+
+#[test]
+fn retention_prunes_only_expired_runs_with_supported_metadata() {
+    let f = Fixture::new();
+    let artifact = r#"{"tasks":[],"exit_code":0}"#;
+    let expired = f.entry("expired", artifact);
+    for (name, key, value, status) in [
+        ("future", "schema_version", json!(99), "unsupported"),
+        ("malformed", "run_id", json!(""), "malformed"),
+        (
+            "oversized",
+            "display_name",
+            json!("x".repeat(300 * 1024)),
+            "oversized",
+        ),
+        ("active", "status", json!("running"), "loaded"),
+    ] {
+        let metadata = f.entry(name, artifact).join("run-meta.json");
+        let mut doc: Value = serde_json::from_slice(&fs::read(&metadata).unwrap()).unwrap();
+        doc[key] = value;
+        fs::write(metadata, doc.to_string()).unwrap();
+        let out = f.run(&["runs", "inspect", name, "--json"]);
+        assert!(out.status.success());
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["runs"][0]["metadata_status"], status);
+    }
+    let duplicate = f.entry("duplicate", artifact).join("run-meta.json");
+    let original = fs::read_to_string(&duplicate).unwrap();
+    fs::write(
+        duplicate,
+        format!(
+            r#"{},"run_id":"other-id"}}"#,
+            original.strip_suffix('}').unwrap()
+        ),
+    )
+    .unwrap();
+
+    let before = snapshot(f.root.path());
+    let preview = f.run(&["runs", "prune", "--dry-run"]);
+    assert!(preview.status.success());
+    let mut expected: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(expected["dry_run"], true);
+    assert_eq!(expected["removed"], json!(["expired"]));
+    assert_eq!(
+        expected["retained"],
+        json!(["active", "duplicate", "future", "malformed", "oversized"])
+    );
+    let duplicate = f.run(&["runs", "inspect", "duplicate", "--json"]);
+    assert!(duplicate.status.success());
+    let report: Value = serde_json::from_slice(&duplicate.stdout).unwrap();
+    assert_eq!(report["runs"][0]["metadata_status"], "malformed");
+    assert_eq!(snapshot(f.root.path()), before);
+
+    let applied = f.run(&["runs", "prune"]);
+    assert!(applied.status.success());
+    expected["dry_run"] = json!(false);
+    let actual: Value = serde_json::from_slice(&applied.stdout).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        snapshot(f.root.path()),
+        before
+            .into_iter()
+            .filter(|(path, _, _)| !path.starts_with(&expired))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
