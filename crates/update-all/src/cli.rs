@@ -1166,7 +1166,7 @@ enum CompletionsCmd {
 #[command(
     about = "Probe completion-capable tools and write managed completion files.",
     long_about = "Probe completion-capable tools and write managed completion files.",
-    after_help = "Managed completion sync starts from the repo catalog, then additively merges user config from `[[completions.tools]]` in the active update-all config file.\n\nBeginner authoring loop:\n  1. `update-all config init`\n  2. Add one `[[completions.tools]]` entry\n  3. `update-all config validate --strict`\n  4. `update-all completions sync --providers <provider>`\n  5. Run `update-all completions init <shell>` and add its printed line to that shell's startup file. Supported values are `bash`, `zsh`, `fish`, `elvish`, and `powershell`.\n\nThe explicit `--apply --shell <shell>` bridge is legacy compatibility wiring for Zsh and PowerShell only. If you keep your config somewhere else, use `update-all --config /path/to/config.toml completions sync ...`."
+    after_help = "Managed completion sync starts from the repo catalog, then additively merges user config from `[[completions.tools]]` in the active update-all config file.\n\nBeginner authoring loop:\n  1. `update-all config init`\n  2. Add one `[[completions.tools]]` entry\n  3. `update-all config validate --strict`\n  4. `update-all completions sync --providers <provider>`\n  5. Source fresh output from `update-all completions init <shell>` at every shell startup. Do not paste the emitted line into a startup file: it names one immutable snapshot. Supported values are `bash`, `zsh`, `fish`, `elvish`, and `powershell`.\n\nThe explicit `--apply --shell <shell>` bridge is legacy compatibility wiring for Zsh and PowerShell only. If you keep your config somewhere else, use `update-all --config /path/to/config.toml completions sync ...`."
 )]
 struct CompletionsSyncCli {
     #[arg(
@@ -1268,7 +1268,10 @@ struct CompletionsInstallCli {
 }
 
 #[derive(clap::Args, Debug)]
-#[command(about = "Emit read-only shell init code for the active managed completion snapshot.")]
+#[command(
+    about = "Emit read-only shell init code for the active managed completion snapshot.",
+    after_help = "Source fresh output from this command at every shell startup. Do not paste the emitted line into a startup file: it names one immutable snapshot. Use the same managed root as `completions sync`."
+)]
 struct CompletionsInitCli {
     #[arg(value_name = "SHELL")]
     shell: String,
