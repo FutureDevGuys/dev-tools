@@ -1163,7 +1163,9 @@ fn hook_result_channel_is_private_fresh_and_removed() {
     };
     let first = run();
     let second = run();
-    let mode = |line: &str| line.split_whitespace().next().unwrap().to_owned();
+    // GNU ls appends `.` (SELinux context) or `+` (ACL) after the ten mode
+    // characters, so compare only those.
+    let mode = |line: &str| line.split_whitespace().next().unwrap()[..10].to_owned();
     assert_eq!(mode(&first[1]), "-rw-------");
     assert_eq!(mode(&first[2]), "drwx------");
     assert_ne!(first[0], second[0]);
