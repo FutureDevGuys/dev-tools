@@ -717,3 +717,325 @@ fn strict_policy_never_adopts_an_identical_regular_file_as_symlink() {
             .is_file()
     );
 }
+
+fn result_hook_manifest(sandbox: &Sandbox, cases: &[(&str, &str, &str, &str)]) -> PathBuf {
+    sandbox.write("source.txt", "payload\n");
+    let mut manifest = String::from("entries:\n");
+    for (name, phase, on_fail, body) in cases {
+        let script = sandbox.write(&format!("{name}.sh"), format!("{body}\n"));
+        manifest.push_str(&format!(
+            "  - name: {name}\n    source: ./source.txt\n    target: ./out-{name}.txt\n    mode: copy\n    {phase}_script: /bin/sh {}\n    {phase}_script_on_fail: {on_fail}\n",
+            script.display()
+        ));
+    }
+    sandbox.manifest(&manifest)
+}
+
+/// The documented, guarded way to report a result.
+fn report(token: &str) -> String {
+    format!(
+        "if [ -n \"${{SYNC_CONFIGS_HOOK_RESULT-}}\" ]; then printf {token} > \"$SYNC_CONFIGS_HOOK_RESULT\"; fi"
+    )
+}
+
+fn human_run(sandbox: &Sandbox, manifest: &Path, extra: &[&str]) -> Output {
+    sync_configs_command(sandbox)
+        .args(["--no-color", "--log-style", "off"])
+        .args(extra)
+        .arg("--config")
+        .arg(manifest)
+        .output()
+        .expect("execute sync-configs")
+}
+
+fn stdout_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn has_line(text: &str, label: &str, name: &str, needle: &str) -> bool {
+    text.lines()
+        .any(|line| line.contains(label) && line.contains(name) && line.contains(needle))
+}
+
+#[test]
+fn hook_reporting_unchanged_makes_a_converged_second_run_fully_up_to_date() {
+    for phase in ["pre", "post"] {
+        let sandbox = Sandbox::new();
+        let manifest = result_hook_manifest(
+            &sandbox,
+            &[("reconciler", phase, "abort", &report("unchanged"))],
+        );
+        let first = human_run(&sandbox, &manifest, &["--verbose"]);
+        assert_success(&first);
+        assert!(stdout_of(&first).contains("1 updated, 1 up-to-date"));
+        let second = human_run(&sandbox, &manifest, &["--verbose"]);
+        assert_success(&second);
+        let second = stdout_of(&second);
+        assert!(second.contains("0 updated, 2 up-to-date"), "{second}");
+        assert!(!second.contains("Performed"), "{second}");
+        assert!(
+            second.contains(&format!("{phase}_script completed (unchanged)")),
+            "{second}"
+        );
+        // JSON output and exit code agree.
+        let json = run(&sandbox, &manifest, &[]);
+        assert_success(&json);
+        assert_eq!(json_output(&json)["outcome"], "completed");
+    }
+}
+
+#[test]
+fn run_log_counts_unchanged_hooks_as_up_to_date_and_protocol_errors_by_severity() {
+    let sandbox = Sandbox::new();
+    let manifest = result_hook_manifest(
+        &sandbox,
+        &[
+            ("quiet", "post", "abort", &report("unchanged")),
+            ("garbage-abort", "post", "abort", &report("maybe")),
+            ("garbage-continue", "post", "continue", &report("maybe")),
+        ],
+    );
+    let mut counts = None;
+    for round in 0..2 {
+        let output = sync_configs_command(&sandbox)
+            .args(["--log-style", "events", "--config"])
+            .arg(&manifest)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "round {round}");
+        let logs = sandbox.path().join("logs");
+        let mut runs: Vec<_> = fs::read_dir(&logs)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        runs.sort_by_key(|path| {
+            fs::metadata(path.join("events.jsonl"))
+                .unwrap()
+                .modified()
+                .unwrap()
+        });
+        let events = fs::read_to_string(runs.last().unwrap().join("events.jsonl")).unwrap();
+        let summary = events
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|event| event["event"] == "run_summary" || event["kind"] == "run_summary")
+            .unwrap_or_else(|| panic!("no run_summary in {events}"));
+        counts = Some(summary["counts"].clone());
+        assert!(events.contains("\"entry_status\""));
+    }
+    let counts = counts.unwrap();
+    // Second run: 3 up-to-date targets + 1 up-to-date hook, 1 abort script error, 1 info (6 records).
+    assert_eq!(counts["up_to_date"], 4, "{counts}");
+    assert_eq!(counts["script_error"], 1, "{counts}");
+    assert_eq!(counts["info"], 1, "{counts}");
+    assert_eq!(counts["total"], 6, "{counts}");
+}
+
+#[test]
+fn hook_result_values_map_to_performed_up_to_date_or_a_protocol_error() {
+    let sandbox = Sandbox::new();
+    let manifest = result_hook_manifest(
+        &sandbox,
+        &[
+            (
+                "said-unchanged",
+                "post",
+                "continue",
+                "echo unchanged > \"$SYNC_CONFIGS_HOOK_RESULT\"",
+            ),
+            (
+                "said-changed",
+                "post",
+                "continue",
+                "echo changed > \"$SYNC_CONFIGS_HOOK_RESULT\"",
+            ),
+            ("said-nothing", "post", "continue", ":"),
+            ("garbage-continue", "post", "continue", &report("maybe")),
+            ("garbage-abort", "post", "abort", &report("maybe")),
+            (
+                "failed-unchanged",
+                "post",
+                "continue",
+                "echo unchanged > \"$SYNC_CONFIGS_HOOK_RESULT\"; exit 9",
+            ),
+        ],
+    );
+    let output = human_run(&sandbox, &manifest, &["--verbose"]);
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout_of(&output);
+    assert!(
+        has_line(
+            &text,
+            "[skip]",
+            "said-unchanged",
+            "post_script completed (unchanged)"
+        ),
+        "{text}"
+    );
+    assert!(
+        has_line(&text, "[do]", "said-changed", "post_script completed"),
+        "{text}"
+    );
+    assert!(
+        has_line(&text, "[do]", "said-nothing", "post_script completed"),
+        "{text}"
+    );
+    assert!(
+        has_line(
+            &text,
+            "[info]",
+            "garbage-continue",
+            "hook protocol error, on_fail=continue"
+        ),
+        "{text}"
+    );
+    assert!(
+        has_line(
+            &text,
+            "[error]",
+            "garbage-abort",
+            "hook protocol error, on_fail=abort"
+        ),
+        "{text}"
+    );
+    assert!(
+        has_line(
+            &text,
+            "[info]",
+            "failed-unchanged",
+            "failed (exit 9, on_fail=continue)"
+        ),
+        "{text}"
+    );
+    // 6 targets plus the changed and silent hooks are performed; one hook is up to date.
+    assert!(text.contains("Summary: 8 updated, 1 up-to-date"), "{text}");
+    assert!(text.contains("1 errors"), "{text}");
+
+    // A continue-only protocol error does not fail the run.
+    let sandbox = Sandbox::new();
+    let manifest = result_hook_manifest(
+        &sandbox,
+        &[("garbage-continue", "post", "continue", &report("maybe"))],
+    );
+    assert_success(&human_run(&sandbox, &manifest, &[]));
+}
+
+#[test]
+fn unchanged_hook_output_stays_visible_without_verbose() {
+    let sandbox = Sandbox::new();
+    let manifest = result_hook_manifest(
+        &sandbox,
+        &[(
+            "noisy",
+            "post",
+            "abort",
+            &format!(
+                "echo 'warning: drift ignored' >&2; echo out-line; {}",
+                report("unchanged")
+            ),
+        )],
+    );
+    let output = human_run(&sandbox, &manifest, &[]);
+    assert_success(&output);
+    let text = stdout_of(&output);
+    assert!(
+        has_line(
+            &text,
+            "[info]",
+            "noisy",
+            "post_script completed (unchanged)"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("warning: drift ignored") && text.contains("out-line"),
+        "{text}"
+    );
+}
+
+#[test]
+fn missing_result_channel_is_reported_and_guarded_hooks_still_succeed() {
+    let sandbox = Sandbox::new();
+    let manifest = result_hook_manifest(
+        &sandbox,
+        &[("guarded", "post", "abort", &report("unchanged"))],
+    );
+    let output = sync_configs_command(&sandbox)
+        .args(["--no-color", "--log-style", "off", "--config"])
+        .arg(&manifest)
+        .env("TMPDIR", sandbox.path().join("no-such-tmp"))
+        .output()
+        .unwrap();
+    assert_success(&output);
+    let text = stdout_of(&output);
+    assert!(
+        has_line(
+            &text,
+            "[info]",
+            "guarded",
+            "ran without SYNC_CONFIGS_HOOK_RESULT"
+        ),
+        "{text}"
+    );
+    assert!(
+        has_line(&text, "[do]", "guarded", "post_script completed"),
+        "{text}"
+    );
+}
+
+#[test]
+fn hook_result_is_absent_in_dry_run_and_ambient_values_cannot_spoof_it() {
+    let sandbox = Sandbox::new();
+    let manifest = result_hook_manifest(
+        &sandbox,
+        &[(
+            "probe",
+            "post",
+            "abort",
+            "printf %s \"${SYNC_CONFIGS_HOOK_RESULT-unset}\" > seen.txt",
+        )],
+    );
+    let dry = sync_configs_command(&sandbox)
+        .args(["--log-style", "off", "--dry-run", "--config"])
+        .arg(&manifest)
+        .output()
+        .unwrap();
+    assert_success(&dry);
+    assert!(!sandbox.path().join("seen.txt").exists());
+
+    let ambient = sandbox.write("ambient-result", "unchanged");
+    let output = sync_configs_command(&sandbox)
+        .args(["--log-style", "off", "--config"])
+        .arg(&manifest)
+        .env("SYNC_CONFIGS_HOOK_RESULT", &ambient)
+        .output()
+        .unwrap();
+    assert_success(&output);
+    let seen = fs::read_to_string(sandbox.path().join("seen.txt")).unwrap();
+    assert_ne!(Path::new(&seen), ambient.as_path());
+    assert!(
+        seen.starts_with(sandbox.path().join("tmp").to_str().unwrap()),
+        "{seen}"
+    );
+    assert!(
+        !Path::new(&seen).exists(),
+        "result channel must be removed after the hook"
+    );
+
+    // A hook that writes nothing must not inherit an ambient `unchanged` file.
+    let quiet = result_hook_manifest(&sandbox, &[("quiet", "post", "abort", ":")]);
+    let output = sync_configs_command(&sandbox)
+        .args(["--no-color", "--log-style", "off", "--config"])
+        .arg(&quiet)
+        .env("SYNC_CONFIGS_HOOK_RESULT", &ambient)
+        .output()
+        .unwrap();
+    assert_success(&output);
+    let text = stdout_of(&output);
+    assert!(
+        has_line(&text, "[do]", "quiet", "post_script completed"),
+        "{text}"
+    );
+    assert!(!text.contains("(unchanged)"), "{text}");
+    assert_eq!(fs::read_to_string(&ambient).unwrap(), "unchanged");
+}

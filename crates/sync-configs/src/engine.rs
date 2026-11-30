@@ -19,7 +19,8 @@ use crate::filesystem::{
     ExpansionOptions, ManagedPathPolicy,
 };
 use crate::hooks::{
-    EntryConvergence, HookDecision, HookPlan, HookRunMode, HookShell, HookState, PostHookDecision,
+    EntryConvergence, HookDecision, HookPlan, HookResult, HookRunMode, HookShell, HookState,
+    PostHookDecision,
 };
 use crate::interrupt::Interrupted;
 use crate::manifest::{
@@ -517,16 +518,28 @@ fn converge(cli: &Cli, loaded: LoadedRequest, run_id: Option<&str>) -> Result<Re
             }
             (_, HookState::FailedContinue) => Status::Info,
             (_, HookState::Planned) => Status::Info,
-            (_, HookState::Succeeded) => Status::Performed,
+            (_, HookState::Succeeded) => {
+                succeeded_hook_status(execution.result(), has_output(&execution))
+            }
             (_, HookState::FailedAbort | HookState::FailedSkip) => Status::ScriptError,
         };
         report.records.push(Record {
             status: record_status,
             scope: pre.entry.scope_label(),
             name: pre.entry.name.clone(),
-            message: hook_message("pre_script", status.state, status.exit_code),
+            message: hook_message(
+                "pre_script",
+                status.state,
+                status.exit_code,
+                execution.result(),
+            ),
             output: combined_hook_output(&execution),
         });
+        if execution.result() == HookResult::Unavailable {
+            report
+                .records
+                .push(result_unavailable_record(pre.entry, "pre_script"));
+        }
     }
 
     let expansion_options = ExpansionOptions {
@@ -781,15 +794,27 @@ fn converge(cli: &Cli, loaded: LoadedRequest, run_id: Option<&str>) -> Result<Re
             (_, HookState::FailedSkip | HookState::FailedContinue | HookState::Planned) => {
                 Status::Info
             }
-            (_, HookState::Succeeded) => Status::Performed,
+            (_, HookState::Succeeded) => {
+                succeeded_hook_status(post.execution.result(), has_output(&post.execution))
+            }
         };
         report.records.push(Record {
             status: record_status,
             scope: post.entry.scope_label(),
             name: post.entry.name.clone(),
-            message: hook_message("post_script", state, post.execution.status().exit_code),
+            message: hook_message(
+                "post_script",
+                state,
+                post.execution.status().exit_code,
+                post.execution.result(),
+            ),
             output: combined_hook_output(&post.execution),
         });
+        if post.execution.result() == HookResult::Unavailable {
+            report
+                .records
+                .push(result_unavailable_record(post.entry, "post_script"));
+        }
     }
 
     Ok(report)
@@ -1111,10 +1136,62 @@ fn filesystem_message(status: EntryStatus, dry_run: bool) -> String {
     .to_owned()
 }
 
-fn hook_message(phase: &str, state: HookState, exit_code: Option<i32>) -> String {
+/// A succeeded hook is performed unless it reported `unchanged`. An unchanged
+/// hook that printed anything stays visible as information, because up-to-date
+/// records are folded away without `--verbose`. A protocol error never reaches
+/// here: the hook layer reports it with the hook's `on_fail` failure state.
+fn succeeded_hook_status(result: HookResult, printed: bool) -> Status {
+    match result {
+        HookResult::Unchanged if printed => Status::Info,
+        HookResult::Unchanged => Status::UpToDate,
+        HookResult::NotReported
+        | HookResult::Changed
+        | HookResult::Invalid
+        | HookResult::Unavailable => Status::Performed,
+    }
+}
+
+fn has_output(execution: &crate::hooks::HookExecution) -> bool {
+    combined_hook_output(execution).is_some()
+}
+
+/// Information record for a hook that ran without its result channel.
+fn result_unavailable_record(entry: &Entry, phase: &str) -> Record {
+    Record {
+        status: Status::Info,
+        scope: entry.scope_label(),
+        name: entry.name.clone(),
+        message: format!(
+            "{phase} ran without SYNC_CONFIGS_HOOK_RESULT (result channel could not be created)"
+        ),
+        output: None,
+    }
+}
+
+fn hook_message(
+    phase: &str,
+    state: HookState,
+    exit_code: Option<i32>,
+    result: HookResult,
+) -> String {
     match state {
         HookState::Planned => format!("{phase} planned"),
-        HookState::Succeeded => format!("{phase} completed"),
+        HookState::Succeeded => match result {
+            HookResult::Unchanged => format!("{phase} completed (unchanged)"),
+            _ => format!("{phase} completed"),
+        },
+        HookState::FailedAbort | HookState::FailedSkip | HookState::FailedContinue
+            if result == HookResult::Invalid =>
+        {
+            let policy = match state {
+                HookState::FailedAbort => "abort",
+                HookState::FailedSkip => "skip",
+                _ => "continue",
+            };
+            format!(
+                "{phase} wrote an invalid SYNC_CONFIGS_HOOK_RESULT (hook protocol error, on_fail={policy})"
+            )
+        }
         HookState::FailedAbort => format!(
             "{phase} failed (exit {}, on_fail=abort)",
             exit_code.unwrap_or(-1)

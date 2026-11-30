@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 #[cfg(any(debug_assertions, feature = "test-support"))]
 use std::time::{Duration, Instant};
@@ -1028,4 +1028,175 @@ fn hook_phase_and_progress_names_are_stable_public_tokens() {
         HookShell::current().unwrap().executable(),
         Path::new("/bin/sh")
     );
+}
+
+fn run_result_hook(
+    root: &Path,
+    privilege: &str,
+    command: &str,
+    mode: HookRunMode,
+) -> sync_configs::hooks::HookExecution {
+    let manifest = load(
+        root,
+        &format!(
+            "entries:\n  - name: result\n    source: ./source\n    target: ./target\n    mode: copy\n    post_script: {command:?}\n    post_script_privilege: {privilege}\n    post_script_on_fail: abort\n"
+        ),
+    );
+    let (sudo, _) = forwarding_sudo(root);
+    let session = PrivilegeSession::new_authenticated_injected_sudo_for_test(sudo).unwrap();
+    let plan = HookPlan::prepare(
+        manifest.entries.iter(),
+        root,
+        HookShell::current().unwrap(),
+        mode,
+    )
+    .unwrap()
+    .with_context(HookContext::new(
+        manifest.path.clone(),
+        &[],
+        None,
+        path_context(root),
+    ));
+    let mut records = plan
+        .run_post_hooks(Some(&session), |_| EntryConvergence::UpToDate)
+        .unwrap();
+    records.remove(0).execution
+}
+
+#[test]
+fn hook_result_channel_is_interpreted_exactly() {
+    use sync_configs::hooks::HookResult::{Changed, Invalid, NotReported, Unchanged};
+    let cases = [
+        (
+            "printf unchanged > \"$SYNC_CONFIGS_HOOK_RESULT\"",
+            Unchanged,
+        ),
+        ("echo unchanged > \"$SYNC_CONFIGS_HOOK_RESULT\"", Unchanged),
+        ("printf changed > \"$SYNC_CONFIGS_HOOK_RESULT\"", Changed),
+        (":", NotReported),
+        ("printf '' > \"$SYNC_CONFIGS_HOOK_RESULT\"", NotReported),
+        ("rm \"$SYNC_CONFIGS_HOOK_RESULT\"", NotReported),
+        ("echo Unchanged > \"$SYNC_CONFIGS_HOOK_RESULT\"", Invalid),
+        (
+            "printf 'unchanged\\n\\n' > \"$SYNC_CONFIGS_HOOK_RESULT\"",
+            Invalid,
+        ),
+        ("printf ' changed' > \"$SYNC_CONFIGS_HOOK_RESULT\"", Invalid),
+        (
+            "printf 'unchanged x' > \"$SYNC_CONFIGS_HOOK_RESULT\"",
+            Invalid,
+        ),
+        (
+            "head -c 4096 /dev/zero > \"$SYNC_CONFIGS_HOOK_RESULT\"",
+            Invalid,
+        ),
+        (
+            "rm \"$SYNC_CONFIGS_HOOK_RESULT\"; ln -s /etc/hostname \"$SYNC_CONFIGS_HOOK_RESULT\"",
+            Invalid,
+        ),
+        (
+            "rm \"$SYNC_CONFIGS_HOOK_RESULT\"; mkdir \"$SYNC_CONFIGS_HOOK_RESULT\"",
+            Invalid,
+        ),
+    ];
+    for (command, expected) in cases {
+        let root = TempDir::new().unwrap();
+        let execution = run_result_hook(root.path(), "user", command, HookRunMode::Apply);
+        assert_eq!(execution.result(), expected, "{command}");
+        // A protocol error takes the hook's on_fail (abort) failure state.
+        let state = if expected == Invalid {
+            HookState::FailedAbort
+        } else {
+            HookState::Succeeded
+        };
+        assert_eq!(execution.status().state, state, "{command}");
+    }
+}
+
+#[test]
+fn a_fifo_in_place_of_the_result_file_is_invalid_and_never_blocks() {
+    use sync_configs::hooks::HookResult;
+    let root = TempDir::new().unwrap();
+    let path = root.path().to_path_buf();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let execution = run_result_hook(
+            &path,
+            "user",
+            "rm \"$SYNC_CONFIGS_HOOK_RESULT\"; mkfifo \"$SYNC_CONFIGS_HOOK_RESULT\"",
+            HookRunMode::Apply,
+        );
+        let _ = sender.send(execution.result());
+    });
+    let result = receiver
+        .recv_timeout(Duration::from_secs(20))
+        .expect("reading a FIFO result must not block");
+    assert_eq!(result, HookResult::Invalid);
+}
+
+#[test]
+fn failed_hooks_ignore_the_result_file() {
+    use sync_configs::hooks::HookResult;
+    for command in [
+        "printf unchanged > \"$SYNC_CONFIGS_HOOK_RESULT\"; exit 3",
+        "printf junk > \"$SYNC_CONFIGS_HOOK_RESULT\"; exit 3",
+    ] {
+        let root = TempDir::new().unwrap();
+        let execution = run_result_hook(root.path(), "user", command, HookRunMode::Apply);
+        assert_eq!(execution.status().state, HookState::FailedAbort);
+        assert_eq!(execution.result(), HookResult::NotReported);
+    }
+}
+
+#[test]
+fn hook_result_channel_is_private_fresh_and_removed() {
+    // `ls -ld` is POSIX; modes are checked from Rust rather than GNU stat.
+    let root = TempDir::new().unwrap();
+    let probe =
+        "p=$SYNC_CONFIGS_HOOK_RESULT; echo \"$p\"; ls -ld \"$p\"; ls -ld \"$(dirname \"$p\")\"";
+    let run = || {
+        let execution = run_result_hook(root.path(), "user", probe, HookRunMode::Apply);
+        let text = String::from_utf8(execution.stdout().to_vec()).unwrap();
+        let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        lines
+    };
+    let first = run();
+    let second = run();
+    // GNU ls appends `.` (SELinux context) or `+` (ACL) after the ten mode
+    // characters, so compare only those.
+    let mode = |line: &str| line.split_whitespace().next().unwrap()[..10].to_owned();
+    assert_eq!(mode(&first[1]), "-rw-------");
+    assert_eq!(mode(&first[2]), "drwx------");
+    assert_ne!(first[0], second[0]);
+    assert!(!Path::new(&first[0]).exists());
+
+    // Owner check from Rust: the channel is owned by the invoking user.
+    let owner_probe = "p=$SYNC_CONFIGS_HOOK_RESULT; echo \"$p\"; ls -ldn \"$p\"";
+    let execution = run_result_hook(root.path(), "user", owner_probe, HookRunMode::Apply);
+    let text = String::from_utf8(execution.stdout().to_vec()).unwrap();
+    let uid = fs::metadata(root.path()).unwrap().uid().to_string();
+    assert_eq!(
+        text.lines().nth(1).unwrap().split_whitespace().nth(2),
+        Some(uid.as_str()),
+        "{text}"
+    );
+}
+
+#[test]
+fn privileged_and_planned_hooks_get_no_result_channel() {
+    use sync_configs::hooks::HookResult;
+    let root = TempDir::new().unwrap();
+    let sudo = run_result_hook(
+        root.path(),
+        "sudo",
+        "printf %s \"${SYNC_CONFIGS_HOOK_RESULT-unset}\"",
+        HookRunMode::Apply,
+    );
+    assert_eq!(sudo.stdout(), b"unset");
+    assert_eq!(sudo.result(), HookResult::NotReported);
+
+    let dry = run_result_hook(root.path(), "user", "exit 1", HookRunMode::DryRun);
+    assert_eq!(dry.status().state, HookState::Planned);
+    assert_eq!(dry.result(), HookResult::NotReported);
 }
