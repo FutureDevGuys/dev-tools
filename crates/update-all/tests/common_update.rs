@@ -154,3 +154,25 @@ fn common_status_missing_home_still_emits_json() {
     assert_eq!(result["exit_code"], 2);
     assert_eq!(result["changed"], false);
 }
+
+#[test]
+fn common_status_human_distinguishes_absence_from_missing_release_evidence() {
+    let home = tempfile::tempdir().unwrap();
+    Command::new(assert_cmd::cargo::cargo_bin!("update-all"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("XDG_STATE_HOME", home.path().join("state"))
+        .env("PATH", "/nonexistent")
+        .current_dir(home.path())
+        .args(["update", "status"])
+        .timeout(std::time::Duration::from_secs(5))
+        .assert()
+        .success()
+        .stdout(concat!(
+            "update-all update status: Unknown\n",
+            "Installation: absent\n",
+            "Release evidence: not cached\n",
+        ))
+        .stderr("");
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+}

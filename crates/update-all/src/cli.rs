@@ -1575,6 +1575,35 @@ impl CommonUpdateCli {
             crate::ua_outln!("{}", serde_json::to_string(&result)?);
         } else {
             crate::ua_outln!("update-all update {operation}: {:?}", result.outcome);
+            if result.operation == dev_tools_product::CommonOperation::UpdateStatus {
+                use dev_tools_product::{CacheFreshness, InstallationState};
+
+                if let Some(state) = result.installation_state {
+                    let state = match state {
+                        InstallationState::Managed => "managed",
+                        InstallationState::External => "external",
+                        InstallationState::Absent => "absent",
+                        InstallationState::Unknown => "unknown",
+                        InstallationState::NotApplicable => "not applicable",
+                    };
+                    crate::ua_outln!("Installation: {state}");
+                }
+                if let Some(version) = &result.installed_version {
+                    crate::ua_outln!("Installed version: {version}");
+                }
+                if let Some(freshness) = result.cache_freshness {
+                    let evidence = match freshness {
+                        CacheFreshness::Fresh => "fresh",
+                        CacheFreshness::Expired => "expired",
+                        CacheFreshness::Absent => "not cached",
+                        CacheFreshness::NotApplicable => "not applicable",
+                    };
+                    crate::ua_outln!("Release evidence: {evidence}");
+                }
+                if let Some(version) = &result.available_version {
+                    crate::ua_outln!("Cached release: {version}");
+                }
+            }
             if let Some(kind) = result.error_kind {
                 crate::ua_errln!("update {operation} failed: {kind:?}");
             }
