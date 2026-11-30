@@ -45,6 +45,56 @@ fn common_status_observes_absence_without_initializing() {
 }
 
 #[test]
+fn common_status_empty_xdg_state_home_uses_the_default_without_writes() {
+    let fixture = b"external fixture, not executable";
+    for (external, expected_state) in [(false, "absent"), (true, "external")] {
+        let home = tempfile::tempdir().unwrap();
+        let local = home.path().join(".local");
+        let bin = local.join("bin");
+        let public = bin.join("update-all");
+        if external {
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(&public, fixture).unwrap();
+        }
+
+        let run = |xdg_state_home: Option<&std::path::Path>, exit_code| -> Value {
+            let mut command = Command::new(assert_cmd::cargo::cargo_bin!("update-all"));
+            command
+                .env_clear()
+                .env("HOME", home.path())
+                .env("PATH", "/nonexistent")
+                .current_dir(home.path())
+                .args(["update", "status", "--json"])
+                .timeout(std::time::Duration::from_secs(5));
+            if let Some(state_home) = xdg_state_home {
+                command.env("XDG_STATE_HOME", state_home);
+            }
+            let result = command.assert().code(exit_code).stderr("");
+            serde_json::from_slice(&result.get_output().stdout).unwrap()
+        };
+
+        let default = run(None, 0);
+        assert_eq!(default["installation_state"], expected_state);
+        assert_eq!(default["changed"], false);
+        assert_eq!(default, run(Some(&local.join("state")), 0));
+        assert_eq!(default, run(Some(std::path::Path::new("")), 0));
+
+        let relative = run(Some(std::path::Path::new("project-state")), 4);
+        assert_eq!(relative["outcome"], "authority_violation");
+        assert_eq!(relative["changed"], false);
+        assert_eq!(
+            std::fs::read_dir(home.path()).unwrap().count(),
+            usize::from(external)
+        );
+        if external {
+            assert_eq!(std::fs::read_dir(&local).unwrap().count(), 1);
+            assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 1);
+            assert_eq!(std::fs::read(&public).unwrap(), fixture);
+        }
+    }
+}
+
+#[test]
 fn common_status_preserves_external_command_and_emits_one_error_document() {
     use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().unwrap();
