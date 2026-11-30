@@ -81,6 +81,75 @@ fn corrupt_neighbor_does_not_hide_healthy_history() {
     assert!(f.run(&["resume", "healthy", "--json"]).status.success());
 }
 
+#[cfg(unix)]
+#[test]
+fn non_utf8_archive_path_does_not_hide_run_inspection_json() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let fixture = Fixture::new();
+    let healthy_name = "café";
+    let archive_id = "a7c4ed1d-4950-4721-90a8-ef4bac9d3226";
+    let artifact = r#"{"schema_version":1,"tasks":[{"status":"completed"}],"exit_code":0}"#;
+    let healthy = fixture.entry(healthy_name, artifact);
+    let source = fixture.entry(archive_id, artifact);
+    let archive = source
+        .parent()
+        .unwrap()
+        .join(OsString::from_vec(b"archive-\xff".to_vec()));
+    fs::rename(&source, &archive).unwrap();
+    assert!(archive.to_str().is_none());
+    let before = snapshot(fixture.root.path());
+
+    let inspected = fixture.run(&["runs", "inspect", "--json"]);
+    assert!(
+        inspected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspected.stderr)
+    );
+    let report: Value = serde_json::from_slice(&inspected.stdout).unwrap();
+    assert_eq!(report["schema"], "update-all-run-inspection-v1");
+    let rows = report["runs"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let archived_row = rows.iter().find(|row| row["run_id"] == archive_id).unwrap();
+    assert_eq!(
+        archived_row["path"].as_str(),
+        Some(archive.to_string_lossy().as_ref())
+    );
+    assert_eq!(archived_row["evidence_status"], "available");
+    assert_eq!(archived_row["task_count"], 1);
+    assert_eq!(archived_row["exit_code"], 0);
+    let healthy_row = rows
+        .iter()
+        .find(|row| row["run_id"] == healthy_name)
+        .unwrap();
+    assert_eq!(healthy_row["path"].as_str(), healthy.to_str());
+
+    let exact = fixture.run(&["runs", "inspect", archive_id, "--json"]);
+    assert!(
+        exact.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exact.stderr)
+    );
+    let exact: Value = serde_json::from_slice(&exact.stdout).unwrap();
+    assert_eq!(exact["runs"], serde_json::json!([archived_row]));
+
+    let plain = fixture.run(&["runs", "inspect"]);
+    assert!(plain.status.success());
+    let plain = String::from_utf8(plain.stdout).unwrap();
+    assert_eq!(plain.matches("evidence=available").count(), 2);
+
+    let restore = fixture.run(&["restore", "--json"]);
+    assert!(restore.status.success());
+    let restore: Vec<Value> = serde_json::from_slice(&restore.stdout).unwrap();
+    let restored_archive = restore
+        .iter()
+        .find(|row| row["run_id"] == archive_id)
+        .unwrap();
+    assert_eq!(restored_archive["path"], archived_row["path"]);
+    assert_eq!(snapshot(fixture.root.path()), before);
+}
+
 #[test]
 fn inspection_reports_unknown_without_rewriting_evidence() {
     let f = Fixture::new();

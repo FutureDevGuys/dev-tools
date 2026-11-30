@@ -741,6 +741,7 @@ pub(crate) struct RunInspectionReport {
 #[derive(Serialize)]
 pub(crate) struct RunInspection {
     pub(crate) directory_name: String,
+    #[serde(serialize_with = "serialize_inspection_path")]
     path: PathBuf,
     pub(crate) metadata_status: &'static str,
     pub(crate) run_artifact_status: &'static str,
@@ -754,6 +755,15 @@ pub(crate) struct RunInspection {
     pub(crate) task_count: Option<usize>,
     pub(crate) issue_count: Option<usize>,
     exit_code: Option<i32>,
+}
+
+fn serialize_inspection_path<S>(path: &Path, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    // JSON paths are display strings, as in restore/resume. One native path
+    // that cannot be represented verbatim must not hide the entire report.
+    serializer.serialize_str(&path.to_string_lossy())
 }
 
 fn inspection_directories(root: &Path, query: Option<&str>) -> Result<Vec<PathBuf>> {
