@@ -68,6 +68,141 @@ fn default_status_is_explicitly_unaudited_and_full_status_retains_catalog_audit(
     assert_eq!(doctor["status"]["maintenance_scope"], "full");
 }
 
+fn assert_automatic_maintenance_observation(
+    home: &Path,
+    root: &RootHandle,
+    recorded: serde_json::Value,
+    observation_error: Option<&str>,
+    healthy: bool,
+) {
+    let data = home.join("data");
+    let intercept = data.join("dev-cache/intercepts");
+    fs::create_dir_all(&intercept).unwrap();
+    let run = |args: &[&str], status: i32| {
+        let output = command(home, root)
+            .env("XDG_DATA_HOME", &data)
+            .env("LOCALAPPDATA", &data)
+            .env("PATH", &intercept)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(status), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+
+    let full = run(&["status", "--full"], 0);
+    let maintenance = &full["maintenance"];
+    assert_eq!(full["maintenance_scope"], "full");
+    assert_eq!(maintenance["last_automatic"], recorded);
+    assert_eq!(
+        maintenance.get("last_automatic_error"),
+        observation_error.map(serde_json::Value::from).as_ref()
+    );
+
+    let doctor = run(&["doctor"], i32::from(!healthy));
+    let checks = doctor["checks"].as_array().unwrap();
+    let check = checks
+        .iter()
+        .find(|check| check["name"] == "maintenance")
+        .unwrap();
+    assert_eq!(check["ok"], healthy);
+    assert_eq!(&check["status"], maintenance);
+    assert_eq!(&doctor["status"]["maintenance"], maintenance);
+
+    let light = run(&["status"], 0);
+    assert_eq!(light["maintenance_scope"], "not_observed");
+    assert!(light["maintenance"].is_null());
+}
+
+#[test]
+fn last_automatic_gc_observation_distinguishes_absent_and_malformed_records() {
+    use serde_json::{json, Value};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = RootHandle::initialize(&temp.path().join("cache-root")).unwrap();
+    let marker = root.control().join("last-automatic-gc.json");
+    assert_automatic_maintenance_observation(temp.path(), &root, Value::Null, None, true);
+    assert!(!marker.exists());
+
+    for (record, healthy) in [
+        (json!({"schema_version": 1, "complete": true}), true),
+        (json!({"schema_version": 1, "complete": false}), false),
+        (
+            json!({"schema_version": 1, "complete": false, "error": "recorded prior failure"}),
+            false,
+        ),
+    ] {
+        let bytes = serde_json::to_vec(&record).unwrap();
+        fs::write(&marker, &bytes).unwrap();
+        assert_automatic_maintenance_observation(temp.path(), &root, record, None, healthy);
+        assert_eq!(fs::read(&marker).unwrap(), bytes);
+    }
+
+    for bytes in [b"".as_slice(), b"{\"schema_version\":1,\"complete\":"] {
+        fs::write(&marker, bytes).unwrap();
+        assert_automatic_maintenance_observation(
+            temp.path(),
+            &root,
+            Value::Null,
+            Some("malformed"),
+            false,
+        );
+        assert_eq!(fs::read(&marker).unwrap(), bytes);
+    }
+
+    fs::remove_file(&marker).unwrap();
+    fs::create_dir(&marker).unwrap();
+    assert!(fs::read(&marker).is_err());
+    assert_automatic_maintenance_observation(
+        temp.path(),
+        &root,
+        Value::Null,
+        Some("unreadable"),
+        false,
+    );
+    assert!(marker.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn last_automatic_gc_observation_reports_permission_denied_without_repair() {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = RootHandle::initialize(&temp.path().join("cache-root")).unwrap();
+    let marker = root.control().join("last-automatic-gc.json");
+    let bytes = b"{\"schema_version\":1,\"complete\":true}";
+    fs::write(&marker, bytes).unwrap();
+    let permissions = fs::metadata(&marker).unwrap().permissions();
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0)).unwrap();
+    // A process with DAC override can still read a mode-zero file.
+    if let Err(error) = fs::read(&marker) {
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert_automatic_maintenance_observation(
+            temp.path(),
+            &root,
+            serde_json::Value::Null,
+            Some("unreadable"),
+            false,
+        );
+        assert_eq!(
+            fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+            0
+        );
+    }
+    fs::set_permissions(&marker, permissions).unwrap();
+    assert_eq!(fs::read(&marker).unwrap(), bytes);
+    assert_automatic_maintenance_observation(
+        temp.path(),
+        &root,
+        serde_json::from_slice(bytes).unwrap(),
+        None,
+        true,
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn diagnostics_match_missing_intercepts_only_by_literal_path() {

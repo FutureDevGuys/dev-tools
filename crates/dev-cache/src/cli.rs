@@ -969,6 +969,7 @@ fn doctor(config: &Config, config_path: Option<&Path>, json: bool) -> Result<i32
                 maintenance_ok = maintenance.catalog_issues.is_empty()
                     && maintenance.repository_issues.is_empty()
                     && maintenance.trash_backlog == 0
+                    && maintenance.last_automatic_error.is_none()
                     && maintenance.last_automatic.as_ref().is_none_or(|last| {
                         last.get("error").is_none()
                             && last
