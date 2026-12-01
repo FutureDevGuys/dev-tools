@@ -783,20 +783,43 @@ fn inspection_directories(root: &Path, query: Option<&str>) -> Result<Vec<PathBu
     history_directories(root)
 }
 
-pub(crate) fn inspect_runs(root: &Path, query: Option<&str>) -> Result<RunInspectionReport> {
+#[derive(Clone, Copy)]
+pub(crate) enum RunInspectionQuery<'a> {
+    All,
+    Auto(&'a str),
+    Uuid(&'a str),
+    DisplayName(&'a str),
+}
+
+impl RunInspectionQuery<'_> {
+    fn matches(self, directory_name: &str, metadata: Option<&RunMetadata>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Auto(query) => {
+                directory_name == query
+                    || metadata
+                        .is_some_and(|meta| meta.run_id == query || meta.display_name == query)
+            }
+            Self::Uuid(query) => metadata.is_some_and(|meta| meta.run_id == query),
+            Self::DisplayName(query) => metadata.is_some_and(|meta| meta.display_name == query),
+        }
+    }
+}
+
+pub(crate) fn inspect_runs(
+    root: &Path,
+    query: RunInspectionQuery<'_>,
+) -> Result<RunInspectionReport> {
+    let directory_query = match query {
+        RunInspectionQuery::Auto(query) => Some(query),
+        _ => None,
+    };
     let mut runs = Vec::new();
-    for path in inspection_directories(root, query)? {
+    for path in inspection_directories(root, directory_query)? {
         let (metadata, metadata_status) = read_run_metadata(&path);
         let directory_name = path_file_name(&path);
-        if let Some(query) = query {
-            // Damaged entries have only an observed directory locator, never an invented identity.
-            if directory_name != query
-                && !metadata
-                    .as_ref()
-                    .is_some_and(|meta| meta.run_id == query || meta.display_name == query)
-            {
-                continue;
-            }
+        if !query.matches(&directory_name, metadata.as_ref()) {
+            continue;
         }
         let (artifact, run_status) = read_run_json_status(&path);
         let task_count = artifact
@@ -835,7 +858,7 @@ pub(crate) fn inspect_runs(root: &Path, query: Option<&str>) -> Result<RunInspec
                 .and_then(|v| i32::try_from(v).ok()),
         });
     }
-    if query.is_some() && runs.is_empty() {
+    if !matches!(query, RunInspectionQuery::All) && runs.is_empty() {
         anyhow::bail!("no run matched the exact inspection query");
     }
     Ok(RunInspectionReport {

@@ -199,10 +199,19 @@ enum RunsCommand {
 
 #[derive(clap::Args, Debug)]
 struct RunsInspectCli {
-    /// Exact run UUID, display name, or observed directory name.
+    /// Exact UUID, display name, or directory basename. Without --by, the basename takes precedence.
     query: Option<String>,
+    /// Match only the selected recorded field. Requires QUERY.
+    #[arg(long, value_enum, requires = "query")]
+    by: Option<RunInspectionField>,
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum RunInspectionField {
+    Uuid,
+    DisplayName,
 }
 
 #[derive(clap::Args, Debug)]
@@ -523,8 +532,18 @@ impl RunsCli {
             .map_err(|error| crate::InvalidPlan(format!("{error:#}")))?;
         match self.command {
             RunsCommand::Inspect(cli) => {
-                let report =
-                    crate::runs::inspect_runs(&runtime.logging.run_dir, cli.query.as_deref())?;
+                use crate::runs::RunInspectionQuery;
+                let query = match (cli.query.as_deref(), cli.by) {
+                    (Some(query), Some(RunInspectionField::Uuid)) => {
+                        RunInspectionQuery::Uuid(query)
+                    }
+                    (Some(query), Some(RunInspectionField::DisplayName)) => {
+                        RunInspectionQuery::DisplayName(query)
+                    }
+                    (Some(query), None) => RunInspectionQuery::Auto(query),
+                    (None, _) => RunInspectionQuery::All,
+                };
+                let report = crate::runs::inspect_runs(&runtime.logging.run_dir, query)?;
                 if cli.json {
                     crate::ua_outln!("{}", serde_json::to_string_pretty(&report)?);
                 } else {

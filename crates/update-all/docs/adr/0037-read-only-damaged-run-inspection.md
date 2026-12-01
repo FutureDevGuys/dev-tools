@@ -16,11 +16,14 @@ issues. Disk exhaustion and interruption make both cases operationally important
 
 ## Decision
 
-`runs inspect [QUERY] [--json]` observes run metadata and final run artifacts
-without repairing, replaying, pruning, or invoking package managers. Its JSON
-schema is `update-all-run-inspection-v1`. An exact directory name remains a usable
-locator when recorded identity is unavailable; no substitute RunMetadata is
-manufactured. Healthy legacy restore/resume fields retain their meanings. Their
+`runs inspect [QUERY] [--by uuid|display-name] [--json]` observes run metadata
+and final run artifacts without repairing, replaying, pruning, or invoking
+package managers. Its JSON schema is `update-all-run-inspection-v1`. In
+positional lookup, an exact directory name takes precedence and remains usable
+when recorded identity is unavailable. Explicit selectors match only the
+selected field of valid metadata in bounded history. They return all matching
+runs, without falling back to directory lookup or inventing RunMetadata.
+Healthy legacy restore/resume fields retain their meanings. Their
 task_count and issue_count now serialize null rather than zero when unavailable;
 human output uses `?`. Invalid metadata neighbors are omitted with one warning.
 
@@ -67,6 +70,8 @@ or package repair workflow is introduced.
 - `unsupported_and_oversized_evidence_is_unknown`
 - `symlinks_and_fifos_are_not_followed_or_opened`
 - `exact_directory_inspection_works_beside_large_unrelated_history`
+- `explicit_selectors_resolve_competing_directory_names`
+- `explicit_selectors_match_one_valid_field_and_keep_all_matching_runs`
 
 ## Runtime acceptance
 
