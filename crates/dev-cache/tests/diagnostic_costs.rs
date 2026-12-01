@@ -377,6 +377,93 @@ esac
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn diagnostics_read_each_owned_intercept_once_per_invocation() {
+    use std::ffi::CString;
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = RootHandle::initialize(&temp.path().join("cache-root")).unwrap();
+    let data = temp.path().join("data");
+    let intercepts = data.join("dev-cache/intercepts");
+    let native = temp.path().join("native");
+    fs::create_dir_all(&intercepts).unwrap();
+    fs::create_dir(&native).unwrap();
+    let target = intercepts.join("bun");
+    let payload = b"#!/bin/sh\nexit 90\n";
+    fs::write(&target, payload).unwrap();
+    fs::write(native.join("bun"), b"#!/bin/sh\nprintf '1.2.7\\n'\n").unwrap();
+    for executable in [&target, &native.join("bun")] {
+        fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let digest = blake3::hash(payload).to_hex().to_string();
+    fs::write(
+        intercepts.join("bun.dev-cache-intercept.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "kind": "bun-intercept",
+            "target": target,
+            "digest": digest,
+            "created_unix": 1,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let path = CString::new(target.as_os_str().as_bytes()).unwrap();
+    for args in [&["status"][..], &["doctor"][..]] {
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        let mut watch = unsafe { fs::File::from_raw_fd(fd) };
+        let wd = unsafe {
+            libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_ACCESS | libc::IN_CLOSE_NOWRITE)
+        };
+        assert!(wd >= 0, "{}", std::io::Error::last_os_error());
+        let output = command(temp.path(), &root)
+            .env("XDG_DATA_HOME", &data)
+            .env(
+                "PATH",
+                std::env::join_paths([&intercepts, &native]).unwrap(),
+            )
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        if args == ["doctor"] {
+            let entry = result["activation"]["entrypoints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["command"] == "bun")
+                .unwrap();
+            assert_eq!(entry["owned"], true);
+            assert_eq!(entry["intercept_digest"], digest);
+            assert_eq!(entry["state"], "routed");
+        } else {
+            assert_eq!(result["routing_complete"], true);
+        }
+        let mut events = [0_u8; 4096];
+        let len = watch.read(&mut events).unwrap();
+        let mut read = false;
+        let mut reads = 0;
+        // A watch on the file has no variable-length event name.
+        for event in events[..len].chunks_exact(size_of::<libc::inotify_event>()) {
+            let mask = u32::from_ne_bytes(event[4..8].try_into().unwrap());
+            if mask & libc::IN_ACCESS != 0 {
+                read = true;
+            }
+            if mask & libc::IN_CLOSE_NOWRITE != 0 {
+                reads += usize::from(read);
+                read = false;
+            }
+        }
+        assert_eq!(reads, 1, "{args:?}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn lightweight_status_and_path_never_open_an_unrelated_catalog_fifo() {
