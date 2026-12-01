@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
@@ -89,6 +89,15 @@ pub struct MaintenanceStatus {
     pub hazards: std::collections::BTreeMap<String, Vec<String>>,
     pub trash_backlog: usize,
     pub last_automatic: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_automatic_error: Option<AutomaticGcObservationError>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomaticGcObservationError {
+    Unreadable,
+    Malformed,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -117,9 +126,15 @@ pub fn pressure_needed(root: &RootHandle, policy: &GcConfig) -> Result<bool> {
 
 pub fn maintenance_status(root: &RootHandle) -> Result<MaintenanceStatus> {
     let (records, issues) = resources::scan(root)?;
-    let last_automatic = fs::read(root.control().join("last-automatic-gc.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let (last_automatic, last_automatic_error) =
+        match fs::read(root.control().join("last-automatic-gc.json")) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(record) => (Some(record), None),
+                Err(_) => (None, Some(AutomaticGcObservationError::Malformed)),
+            },
+            Err(error) if error.kind() == ErrorKind::NotFound => (None, None),
+            Err(_) => (None, Some(AutomaticGcObservationError::Unreadable)),
+        };
     Ok(MaintenanceStatus {
         resources: records.len(),
         catalog_issues: issues,
@@ -127,6 +142,7 @@ pub fn maintenance_status(root: &RootHandle) -> Result<MaintenanceStatus> {
         hazards: resources::hazard_map(&records),
         trash_backlog: trash_backlog(root)?,
         last_automatic,
+        last_automatic_error,
     })
 }
 
