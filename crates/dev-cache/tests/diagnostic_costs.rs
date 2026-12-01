@@ -70,6 +70,84 @@ fn default_status_is_explicitly_unaudited_and_full_status_retains_catalog_audit(
 
 #[cfg(unix)]
 #[test]
+fn diagnostics_match_missing_intercepts_only_by_literal_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let data = temp.path().join("data");
+    let root = RootHandle::initialize(&temp.path().join("cache-root")).unwrap();
+    let intercept = data.join("dev-cache/intercepts");
+    let unrelated = temp.path().join("removed-bin");
+    let other = temp.path().join("also-removed-bin");
+    let ordinary = temp.path().join("ordinary-bin");
+    let alias = temp.path().join("intercept-alias");
+    let profile = home.join(".profile");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&ordinary).unwrap();
+
+    let check = |entries: Option<&[&Path]>, state: &str, occurrences: usize| {
+        let active = state == "active";
+        let run = |subcommand: &str| {
+            let mut command = command(&home, &root);
+            command.arg(subcommand).env("XDG_DATA_HOME", &data);
+            if let Some(entries) = entries {
+                command.env("PATH", std::env::join_paths(entries).unwrap());
+            } else {
+                command.env_remove("PATH");
+            }
+            let output = command.output().unwrap();
+            let expected = if subcommand == "doctor" && !active {
+                1
+            } else {
+                0
+            };
+            assert_eq!(
+                output.status.code(),
+                Some(expected),
+                "wrong {subcommand} exit for {entries:?}"
+            );
+            assert!(output.stderr.is_empty(), "{output:?}");
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+        };
+        let doctor = run("doctor");
+        let activation = &doctor["activation"];
+        assert_eq!(activation["path_state"], state, "{entries:?}");
+        assert_eq!(activation["path_occurrences"], occurrences, "{entries:?}");
+        let expected_files = if profile.exists() {
+            serde_json::json!([profile])
+        } else {
+            serde_json::json!([])
+        };
+        assert_eq!(activation["persistent_activation_files"], expected_files);
+        assert_eq!(doctor["status"]["routing_complete"], active);
+        assert_eq!(run("status")["routing_complete"], active);
+    };
+
+    check(Some(&[&unrelated]), "persistent_configuration_missing", 0);
+    fs::write(
+        &profile,
+        format!("export PATH=\"{}:$PATH\"\n", intercept.display()),
+    )
+    .unwrap();
+    check(Some(&[&unrelated, &other]), "stale_current_shell", 0);
+    check(Some(&[]), "stale_current_shell", 0);
+    check(None, "stale_current_shell", 0);
+    check(Some(&[&intercept, &unrelated]), "active", 1);
+    check(Some(&[&unrelated, &intercept]), "intercept_not_first", 1);
+    check(
+        Some(&[&intercept, &intercept]),
+        "duplicate_intercept_path",
+        2,
+    );
+
+    fs::create_dir_all(&intercept).unwrap();
+    std::os::unix::fs::symlink(&intercept, &alias).unwrap();
+    check(Some(&[&alias, &unrelated]), "active", 1);
+    check(Some(&[&ordinary, &alias]), "intercept_not_first", 1);
+    check(Some(&[&alias, &intercept]), "duplicate_intercept_path", 2);
+}
+
+#[cfg(unix)]
+#[test]
 fn status_and_doctor_observe_each_native_command_once_per_invocation() {
     use std::os::unix::fs::PermissionsExt;
 
