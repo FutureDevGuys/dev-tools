@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use anyhow::{bail, Context, Result};
 use clap::{error::ErrorKind, Args, CommandFactory, Parser, Subcommand, ValueEnum};
@@ -684,10 +685,18 @@ fn status_report(config: &Config, full: bool) -> Result<StatusReport> {
         });
     }
     let root = observe_root(config)?;
+    let mut probes = NativeProbes::diagnostic();
     let mut activation = install::activation_audit(&intercept);
-    let classifications = classify_activation(config, &mut activation);
+    let classifications = classify_activation(config, &mut activation, &mut probes);
     let maintenance = full.then(|| gc::maintenance_status(&root)).transpose()?;
-    status_report_observed(config, &root, &activation, &classifications, maintenance)
+    status_report_observed(
+        config,
+        &root,
+        &activation,
+        &classifications,
+        maintenance,
+        &mut probes,
+    )
 }
 
 fn status_report_observed(
@@ -696,10 +705,11 @@ fn status_report_observed(
     activation: &install::ActivationAudit,
     classifications: &[AdapterActivationClassification],
     maintenance: Option<gc::MaintenanceStatus>,
+    probes: &mut NativeProbes,
 ) -> Result<StatusReport> {
     let intercept = install::default_intercept_dir();
     let repository = Repository::discover(&env::current_dir()?, root)?;
-    let details = status_adapter_details(config, root, repository.as_ref())?;
+    let details = status_adapter_details(config, root, repository.as_ref(), probes)?;
     let routed_adapters = enabled_adapter_names(config)
         .into_iter()
         .filter(|name| {
@@ -755,6 +765,7 @@ fn status_adapter_details(
     config: &Config,
     root: &RootHandle,
     repository: Option<&Repository>,
+    probes: &mut NativeProbes,
 ) -> Result<AdapterStatusDetails> {
     let mut real_executables = HashMap::new();
     let mut adapter_versions = HashMap::new();
@@ -800,13 +811,10 @@ fn status_adapter_details(
                 abstentions.push(format!("{name}: executable not found"));
             }
             let version = real.as_ref().and_then(|program| {
-                Command::new(program)
-                    .args(adapter.version_args())
-                    .output()
-                    .ok()
-                    .filter(|output| output.status.success())
-                    .map(|output| {
-                        String::from_utf8_lossy(&output.stdout)
+                probes
+                    .stdout(program, adapter.version_args())
+                    .map(|stdout| {
+                        String::from_utf8_lossy(&stdout)
                             .lines()
                             .next()
                             .unwrap_or_default()
@@ -816,12 +824,9 @@ fn status_adapter_details(
                     .filter(|value| !value.is_empty())
             });
             adapter_versions.insert(name.clone(), version);
-            let applicable = real.as_deref().is_some_and(|real| match adapter {
-                Adapter::Meson => meson_version_at_least(real, program, &[], 1, 3),
-                Adapter::Bun => program_version_at_least(real, 1, 0),
-                Adapter::Yarn => yarn_is_classic(real, program, &[]),
-                _ => true,
-            });
+            let applicable = real
+                .as_deref()
+                .is_some_and(|real| probes.supports_default_adapter(adapter, real));
             if applicable {
                 applicable_adapters.insert(name.clone());
             } else if real.is_some() {
@@ -867,6 +872,7 @@ fn status_adapter_details(
                     adapter.default_program().unwrap_or_default(),
                     &[],
                     &current_dir,
+                    probes,
                 )
             } else {
                 inherited_defaults.clone()
@@ -995,8 +1001,9 @@ fn doctor(config: &Config, config_path: Option<&Path>, json: bool) -> Result<i32
         )
     };
     checks.push(root_check);
+    let mut probes = NativeProbes::diagnostic();
     let mut activation = install::activation_audit(&install::default_intercept_dir());
-    let classifications = classify_activation(config, &mut activation);
+    let classifications = classify_activation(config, &mut activation, &mut probes);
     let activation_ok = !config.enabled || activation.healthy();
     checks.push(serde_json::json!({
         "name":"intercept-path",
@@ -1016,6 +1023,7 @@ fn doctor(config: &Config, config_path: Option<&Path>, json: bool) -> Result<i32
             &activation,
             &classifications,
             observed_maintenance,
+            &mut probes,
         )
     } else if !config.enabled {
         status_report(config, false)
@@ -1050,6 +1058,7 @@ fn doctor(config: &Config, config_path: Option<&Path>, json: bool) -> Result<i32
 fn classify_activation(
     config: &Config,
     audit: &mut install::ActivationAudit,
+    probes: &mut NativeProbes,
 ) -> Vec<AdapterActivationClassification> {
     let adapters = [
         Adapter::Cargo,
@@ -1075,12 +1084,7 @@ fn classify_activation(
             .find(|entry| entry.command == adapter.default_program().unwrap_or_default())
             .and_then(|entry| entry.real_executable.as_deref());
         let installed = real.is_some();
-        let supported = real.is_some_and(|real| match adapter {
-            Adapter::Meson => meson_version_at_least(real, "meson", &[], 1, 3),
-            Adapter::Bun => program_version_at_least(real, 1, 0),
-            Adapter::Yarn => yarn_is_classic(real, "yarn", &[]),
-            _ => true,
-        });
+        let supported = real.is_some_and(|real| probes.supports_default_adapter(adapter, real));
         let explicit_override = match adapter {
             Adapter::Cargo => config.cargo.real_path.clone(),
             _ => None,
@@ -1624,10 +1628,11 @@ fn run_adapter_intercept(adapter: Adapter, command: &str, args: Vec<OsString>) -
     if compiler_intercept && env::var_os("CCACHE_DISABLE").is_some() {
         return cargo_intercept::delegate(&real, &args, &[], None);
     }
-    if adapter == Adapter::Meson && !meson_version_at_least(&real, command, &args, 1, 3) {
+    let mut probes = NativeProbes::Uncached;
+    if adapter == Adapter::Meson && !meson_version_at_least(&real, command, &mut probes) {
         return cargo_intercept::delegate(&real, &args, &[], None);
     }
-    if adapter == Adapter::Bun && !program_version_at_least(&real, 1, 0) {
+    if adapter == Adapter::Bun && !probes.version_at_least(&real, &["--version"], (1, 0)) {
         return cargo_intercept::delegate(&real, &args, &[], None);
     }
     if !adapter_enabled(&config, adapter) {
@@ -1647,6 +1652,7 @@ fn run_adapter_intercept(adapter: Adapter, command: &str, args: Vec<OsString>) -
         command,
         &args,
         &current_dir,
+        &mut probes,
     );
     if preview.is_empty() {
         if compiler_intercept {
@@ -1693,8 +1699,15 @@ fn run_adapter_intercept(adapter: Adapter, command: &str, args: Vec<OsString>) -
         domain_id: root.domain_id.clone(),
         inherited: env::vars().collect(),
     };
-    let mut environment =
-        filtered_adapter_values(adapter, &context, &real, command, &args, &current_dir);
+    let mut environment = filtered_adapter_values(
+        adapter,
+        &context,
+        &real,
+        command,
+        &args,
+        &current_dir,
+        &mut probes,
+    );
     provenance::attach(
         &context.inherited,
         &mut environment,
@@ -1788,16 +1801,17 @@ fn filtered_adapter_values(
     command: &str,
     args: &[OsString],
     current_dir: &Path,
+    probes: &mut NativeProbes,
 ) -> HashMap<String, String> {
     let mut environment = adapter.environment(context);
-    if adapter == Adapter::Uv && !program_version_at_least(real, 0, 7) {
+    if adapter == Adapter::Uv && !probes.version_at_least(real, &["--version"], (0, 7)) {
         environment.remove("UV_PYTHON_CACHE_DIR");
     }
-    if adapter == Adapter::Yarn && !yarn_is_classic(real, command, args) {
+    if adapter == Adapter::Yarn && !yarn_is_classic(real, command, args, probes) {
         environment.remove("YARN_CACHE_FOLDER");
     }
     apply_native_cli_overrides(adapter, command, args, &mut environment);
-    apply_persistent_overrides(adapter, real, current_dir, &mut environment);
+    apply_persistent_overrides(adapter, real, current_dir, &mut environment, probes);
     environment
 }
 
@@ -1806,16 +1820,15 @@ fn apply_persistent_overrides(
     real: &Path,
     current_dir: &Path,
     environment: &mut HashMap<String, String>,
+    probes: &mut NativeProbes,
 ) {
     match adapter {
         Adapter::Go => {
-            let goenv = Command::new(real)
-                .args(["env", "GOENV"])
-                .output()
-                .ok()
-                .filter(|output| output.status.success())
-                .and_then(|output| String::from_utf8(output.stdout).ok())
-                .map(|value| PathBuf::from(value.trim()));
+            let goenv = probes.stdout(real, &["env", "GOENV"]).and_then(|stdout| {
+                std::str::from_utf8(&stdout)
+                    .ok()
+                    .map(|value| PathBuf::from(value.trim()))
+            });
             if let Some(contents) = goenv
                 .filter(|path| path.is_file())
                 .and_then(|path| fs::read_to_string(path).ok())
@@ -2018,59 +2031,95 @@ fn config_line_present(contents: &str, key: &str) -> bool {
     })
 }
 
-fn program_version_at_least(program: &Path, required_major: u64, required_minor: u64) -> bool {
-    Command::new(program)
-        .arg("--version")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .and_then(|output| parse_program_version(&output))
-        .is_some_and(|(major, minor)| {
-            major > required_major || (major == required_major && minor >= required_minor)
-        })
+enum NativeProbes {
+    // One read-only report, with unchanged inherited environment and cwd.
+    // Keep the executed path, not an inode or canonical alias: argv[0] can
+    // affect behavior. Contextual probes such as Cargo capability stay separate.
+    Diagnostic(HashMap<(OsString, Vec<OsString>), io::Result<Output>>),
+    Uncached,
 }
 
-fn meson_version_at_least(
+impl NativeProbes {
+    fn diagnostic() -> Self {
+        Self::Diagnostic(HashMap::new())
+    }
+
+    fn stdout(&mut self, program: &Path, args: &[impl AsRef<OsStr>]) -> Option<Cow<'_, [u8]>> {
+        let Self::Diagnostic(results) = self else {
+            return Command::new(program)
+                .args(args)
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .map(|output| Cow::Owned(output.stdout));
+        };
+        let key = (
+            program.as_os_str().to_os_string(),
+            args.iter().map(|arg| arg.as_ref().to_os_string()).collect(),
+        );
+        results
+            .entry(key)
+            // Retain failures too. Display and applicability interpret the
+            // same observation independently, including their UTF-8 policy.
+            .or_insert_with_key(|(program, args)| Command::new(program).args(args).output())
+            .as_ref()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| Cow::Borrowed(output.stdout.as_slice()))
+    }
+
+    fn version(&mut self, program: &Path, args: &[impl AsRef<OsStr>]) -> Option<(u64, u64)> {
+        let stdout = self.stdout(program, args)?;
+        parse_program_version(std::str::from_utf8(&stdout).ok()?)
+    }
+
+    fn version_at_least(
+        &mut self,
+        program: &Path,
+        args: &[impl AsRef<OsStr>],
+        required: (u64, u64),
+    ) -> bool {
+        self.version(program, args)
+            .is_some_and(|version| version >= required)
+    }
+
+    fn supports_default_adapter(&mut self, adapter: Adapter, program: &Path) -> bool {
+        let args = adapter.version_args();
+        match adapter {
+            Adapter::Meson => self.version_at_least(program, args, (1, 3)),
+            Adapter::Bun => self.version_at_least(program, args, (1, 0)),
+            Adapter::Yarn => self
+                .version(program, args)
+                .is_some_and(|(major, _)| major < 2),
+            _ => true,
+        }
+    }
+}
+
+fn meson_version_at_least(program: &Path, command: &str, probes: &mut NativeProbes) -> bool {
+    let args = if command.starts_with("python") {
+        &["-m", "mesonbuild.mesonmain", "--version"][..]
+    } else {
+        &["--version"][..]
+    };
+    probes.version_at_least(program, args, (1, 3))
+}
+
+fn yarn_is_classic(
     program: &Path,
     command: &str,
     args: &[OsString],
-    required_major: u64,
-    required_minor: u64,
+    probes: &mut NativeProbes,
 ) -> bool {
-    let output = if command.starts_with("python") {
-        Command::new(program)
-            .args(["-m", "mesonbuild.mesonmain", "--version"])
-            .output()
-    } else {
-        Command::new(program).arg("--version").output()
-    };
-    let _ = args;
-    output
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .and_then(|output| parse_program_version(&output))
-        .is_some_and(|(major, minor)| {
-            major > required_major || (major == required_major && minor >= required_minor)
-        })
-}
-
-fn yarn_is_classic(program: &Path, command: &str, args: &[OsString]) -> bool {
-    let output = if command == "corepack" {
+    let version = if command == "corepack" {
         let Some(manager) = args.first() else {
             return false;
         };
-        Command::new(program).arg(manager).arg("--version").output()
+        probes.version(program, &[manager.as_os_str(), OsStr::new("--version")])
     } else {
-        Command::new(program).arg("--version").output()
+        probes.version(program, &["--version"])
     };
-    output
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .and_then(|output| parse_program_version(&output))
-        .is_some_and(|(major, _)| major < 2)
+    version.is_some_and(|(major, _)| major < 2)
 }
 
 fn parse_program_version(output: &str) -> Option<(u64, u64)> {

@@ -70,6 +70,102 @@ fn default_status_is_explicitly_unaudited_and_full_status_retains_catalog_audit(
 
 #[cfg(unix)]
 #[test]
+fn status_and_doctor_observe_each_native_command_once_per_invocation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = RootHandle::initialize(&temp.path().join("cache-root")).unwrap();
+    let bin = temp.path().join("tools");
+    let log = temp.path().join("native-observations");
+    let goenv = temp.path().join("go-env");
+    fs::create_dir(&bin).unwrap();
+    fs::write(&goenv, "GOMODCACHE=/fixture-only-configured-module-cache\n").unwrap();
+    let stub = r#"#!/bin/sh
+set -eu
+name="${0##*/}"
+printf '%s %s\n' "$name" "$*" >> "$PROBE_LOG"
+case "$name:$*" in
+    'bun:--version') if [ "$MODE" = changed ]; then printf '0.9.0\n'; else printf '1.2.7\n'; fi ;;
+    'meson:--version') if [ "$MODE" = changed ]; then printf '9.2.0\n'; exit 14; else printf '1.5.7\n'; fi ;;
+    'yarn:--version') if [ "$MODE" = changed ]; then printf '1.22.9\n\377\n'; else printf 'Yarn fixture\n1.22.9\n'; fi ;;
+    'uv:--version') printf 'uv 0.8.9\n' ;;
+    'go:version') printf 'go version go1.26.8 linux/amd64\n' ;;
+    'go:env GOENV') printf '%s\n' "$GO_FIXTURE_ENV" ;;
+    *) exit 91 ;;
+esac
+"#;
+    for name in ["bun", "meson", "yarn", "uv", "go"] {
+        let path = bin.join(name);
+        fs::write(&path, stub).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for (args, mode) in [
+        (&["status"][..], "steady"),
+        (&[][..], "steady"),
+        (&["status", "--full"][..], "steady"),
+        (&["doctor"][..], "changed"),
+        (&["status"][..], "steady"),
+    ] {
+        fs::write(&log, "").unwrap();
+        let output = command(temp.path(), &root)
+            .args(args)
+            .env("PATH", &bin)
+            .env("PROBE_LOG", &log)
+            .env("MODE", mode)
+            .env("GO_FIXTURE_ENV", &goenv)
+            .output()
+            .unwrap();
+        let doctor = args == ["doctor"];
+        assert_eq!(output.status.code(), Some(i32::from(doctor)), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let status = if doctor { &report["status"] } else { &report };
+        let versions = &status["adapter_versions"];
+        assert_eq!(versions["go"], "go version go1.26.8 linux/amd64");
+        assert_eq!(versions["uv"], "uv 0.8.9");
+        assert!(status["override_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason.as_str().unwrap().starts_with("go:GOMODCACHE:")));
+        if mode == "changed" {
+            assert_eq!(versions["bun"], "0.9.0");
+            assert!(versions["meson"].is_null());
+            assert_eq!(versions["yarn"], "1.22.9");
+            for name in ["bun", "meson", "yarn"] {
+                assert!(report["adapter_classifications"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| {
+                        entry["adapter"] == name && entry["state"] == "unsupported_version"
+                    }));
+            }
+        } else {
+            assert_eq!(versions["bun"], "1.2.7");
+            assert_eq!(versions["meson"], "1.5.7");
+            assert_eq!(versions["yarn"], "Yarn fixture");
+        }
+        let log = fs::read_to_string(&log).unwrap();
+        let mut probes: Vec<_> = log.lines().collect();
+        probes.sort_unstable();
+        assert_eq!(
+            probes,
+            [
+                "bun --version",
+                "go env GOENV",
+                "go version",
+                "meson --version",
+                "uv --version",
+                "yarn --version",
+            ],
+            "{args:?} mode={mode}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn lightweight_status_and_path_never_open_an_unrelated_catalog_fifo() {
     use std::time::Duration;
     use wait_timeout::ChildExt;
