@@ -13,7 +13,7 @@ pub fn classify_invocation(command: &str, args: &[OsString]) -> Dispatch {
     // Static completion generation needs no cache routing or maintenance. Match
     // only the native root command, never a tool/script argument with that name.
     let completion = match spec.map(|spec| spec.command) {
-        Some("uv") => uv_completion(args),
+        Some("uv") => uv_root_request(args, UvRootRequest::Completion),
         Some("uvx") => args
             .first()
             .is_some_and(|arg| arg == "--generate-shell-completion"),
@@ -32,12 +32,26 @@ pub fn classify_invocation(command: &str, args: &[OsString]) -> Dispatch {
     adapter.map_or(Dispatch::Delegate, Dispatch::Adapter)
 }
 
-fn uv_completion(args: &[OsString]) -> bool {
+pub(crate) fn uv_root_version_request(args: &[OsString]) -> bool {
+    uv_root_request(args, UvRootRequest::Version)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UvRootRequest {
+    Completion,
+    Version,
+}
+
+fn uv_root_request(args: &[OsString], request: UvRootRequest) -> bool {
+    let completion = request == UvRootRequest::Completion;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let arg = arg.as_encoded_bytes();
-        if arg == b"generate-shell-completion" {
+        if completion && arg == b"generate-shell-completion" {
             return true;
+        }
+        if !completion && matches!(arg, b"--version" | b"-V") {
+            return args.next().is_none();
         }
         // Only skip known root options. Never search a workload's arguments or
         // mistake a value (including a non-Unicode path) for the root command.
@@ -52,8 +66,13 @@ fn uv_completion(args: &[OsString]) -> bool {
             | b"--directory"
             | b"--project"
             | b"--config-file" => {
-                if !attached_value && args.next().is_none() {
-                    return false;
+                if !attached_value {
+                    let Some(value) = args.next() else {
+                        return false;
+                    };
+                    if !completion && value.as_encoded_bytes().starts_with(b"-") {
+                        return false;
+                    }
                 }
             }
             b"--no-cache"
@@ -67,14 +86,14 @@ fn uv_completion(args: &[OsString]) -> bool {
             | b"--offline"
             | b"--no-progress"
             | b"--no-config"
-            | b"--help"
-            | b"--version"
                 if !attached_value => {}
+            b"--help" | b"--version" if completion && !attached_value => {}
             _ if arg.starts_with(b"-")
                 && arg.len() > 1
-                && arg[1..]
-                    .iter()
-                    .all(|byte| matches!(byte, b'n' | b'q' | b'v' | b'h' | b'V')) => {}
+                && arg[1..].iter().all(|byte| {
+                    matches!(byte, b'n' | b'q' | b'v')
+                        || (completion && matches!(byte, b'h' | b'V'))
+                }) => {}
             _ => return false,
         }
     }
