@@ -17,7 +17,7 @@ use crate::artifacts;
 use crate::cargo_intercept;
 use crate::cargo_outputs;
 use crate::config::{Config, EnvironmentOverrides};
-use crate::dispatch::{classify_invocation, is_intercept_name, Dispatch};
+use crate::dispatch::{classify_invocation, is_intercept_name, uv_root_version_request, Dispatch};
 use crate::gc::{self, GcOverrides};
 use crate::install;
 use crate::lease::{ActiveLease, RootLease};
@@ -1614,7 +1614,9 @@ fn run_adapter_intercept(adapter: Adapter, command: &str, args: Vec<OsString>) -
     let current_exe = env::current_exe()?;
     let real = cargo_intercept::resolve_real_command(command, &current_exe)?;
     let help = cargo_intercept::is_help_request(args.iter().map(|arg| arg.to_string_lossy()));
-    let informational = help || cargo_intercept::is_version_request(&args);
+    let informational = help
+        || cargo_intercept::is_version_request(&args)
+        || (command == "uv" && uv_root_version_request(&args));
     if informational || !config.enabled {
         let help_status = if config.enabled {
             format!("{command} routing configured; no cache paths opened for help/version")

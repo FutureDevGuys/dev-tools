@@ -318,4 +318,108 @@ mod native {
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8_lossy(&output.stderr).contains("exclusive maintenance"));
     }
+
+    #[test]
+    fn uv_root_version_keeps_native_arguments_and_skips_the_owned_cache_lock() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let fixture = Fixture::new();
+        let root = RootHandle::initialize(&fixture.home.path().join("cache-root")).unwrap();
+        let mut config = Config {
+            root: Some(root.root.clone()),
+            ..Config::default()
+        };
+        config.maintenance.automatic = false;
+        fs::write(&fixture.config, toml::to_string(&config).unwrap()).unwrap();
+        let _exclusive = RootLease::exclusive(&root).unwrap();
+        let before = snapshot(&root.root);
+        let raw = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        let mut versions = [
+            &["--version"][..],
+            &["-V"][..],
+            &["version"][..],
+            &["--offline", "--version"][..],
+            &["--quiet", "--no-config", "--color=never", "-V"][..],
+            &["-vvn", "--version"][..],
+            &["--project", "a path\nwith spaces", "-V"][..],
+            &["--cache-dir=--version", "-V"][..],
+        ]
+        .into_iter()
+        .map(raw)
+        .collect::<Vec<_>>();
+        versions.extend([
+            vec![
+                "--directory".into(),
+                OsString::from_vec(b"non-utf8-\xff".to_vec()),
+                "--version".into(),
+            ],
+            vec![
+                OsString::from_vec(b"--config-file=non-utf8-\xff.toml".to_vec()),
+                "-V".into(),
+            ],
+        ]);
+        for args in versions {
+            for exit in [0, 23] {
+                assert_native(&fixture.run("uv", &args, exit), &args, exit);
+            }
+        }
+        assert_eq!(snapshot(&root.root), before);
+
+        for args in [
+            &["--offline", "version"][..],
+            &["--offline", "version", "2.0"][..],
+            &["--offline", "run", "--version"][..],
+            &["--offline", "cache", "dir"][..],
+            &["--offline", "tool", "list"][..],
+            &["--offline", "pip", "list"][..],
+            &["--offline", "python", "list", "--only-installed"][..],
+            &["--offline", "--", "--version"][..],
+            &["--directory", "--version"][..],
+            &["--directory=--version"][..],
+            &["--config-file", "--", "--version"][..],
+            &["--config-file", "--unknown", "-V"][..],
+            &["--unknown", "--version"][..],
+            &["--version=1"][..],
+            &["--offline", "--version", "--no-config"][..],
+            &["-qV"][..],
+            &["-qx", "-V"][..],
+        ] {
+            let output = fixture.run("uv", &raw(args), 23);
+            assert_eq!(output.status.code(), Some(12), "{args:?}: {output:?}");
+            assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("exclusive maintenance"));
+        }
+        // Legacy routing can touch directory mtimes during its root probe.
+        let after_routing_attempts = snapshot(&root.root);
+        assert!(before.keys().eq(after_routing_attempts.keys()));
+        for (path, prior) in &before {
+            if prior.1.is_some() {
+                assert_eq!(after_routing_attempts.get(path), Some(prior), "{path:?}");
+            }
+        }
+        let help = raw(&["--offline", "--help", "--version"]);
+        let output = fixture.run("uv", &help, 23);
+        let help_prefix =
+            b"dev-cache: uv routing configured; no cache paths opened for help/version\n";
+        assert!(output.stdout.starts_with(help_prefix), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Usage: dev-cache"));
+        let native_len: usize = help.iter().map(|arg| arg.as_bytes().len() + 1).sum();
+        assert_native(
+            &Output {
+                stdout: output.stdout[output.stdout.len() - native_len..].to_vec(),
+                ..output
+            },
+            &help,
+            23,
+        );
+
+        fs::write(&fixture.config, b"invalid TOML [").unwrap();
+        for args in [raw(&["--version"]), raw(&["--offline", "--version"])] {
+            let output = fixture.run("uv", &args, 23);
+            assert_eq!(output.status.code(), Some(10), "{args:?}: {output:?}");
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("TOML"));
+        }
+        assert_eq!(snapshot(&root.root), after_routing_attempts);
+    }
 }
