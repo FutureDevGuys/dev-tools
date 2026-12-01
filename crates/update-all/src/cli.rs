@@ -497,7 +497,7 @@ impl CompletionCli {
 
 impl RestoreCli {
     fn run(self, default_config_path: Option<PathBuf>) -> Result<()> {
-        let root = run_history_root(default_config_path)?;
+        let root = read_only_run_history_root(default_config_path)?;
         let mut runs = if let Some(query) = self.query.as_deref() {
             crate::runs::resolve_run_query(&root, query)?
         } else {
@@ -531,8 +531,7 @@ impl RunsCli {
         match self.command {
             RunsCommand::Inspect(cli) => {
                 use crate::runs::RunInspectionQuery;
-                let root = load_run_inspection_root(default_config_path)
-                    .map_err(|error| crate::InvalidPlan(format!("{error:#}")))?;
+                let root = read_only_run_history_root(default_config_path)?;
                 let query = match (cli.query.as_deref(), cli.by) {
                     (Some(query), Some(RunInspectionField::Uuid)) => {
                         RunInspectionQuery::Uuid(query)
@@ -591,7 +590,7 @@ impl RunsCli {
 
 impl ResumeCli {
     fn run(self, default_config_path: Option<PathBuf>) -> Result<()> {
-        let root = run_history_root(default_config_path)?;
+        let root = read_only_run_history_root(default_config_path)?;
         let matches = crate::runs::resolve_run_query(&root, &self.query)?;
         let Some(run) = select_run_match(&matches)? else {
             bail!("no update-all run matched '{}'", self.query);
@@ -611,7 +610,10 @@ impl RenameCli {
         if trimmed.is_empty() {
             bail!("display name cannot be empty");
         }
-        let root = run_history_root(default_config_path)?;
+        let root = load_runtime_config(default_config_path)
+            .map_err(|error| crate::InvalidPlan(format!("{error:#}")))?
+            .logging
+            .run_dir;
         let matches = crate::runs::resolve_run_query(&root, &self.query)?;
         let Some(run) = select_run_match_for_rename(&matches, &self.query)? else {
             bail!("no update-all run matched '{}'", self.query);
@@ -650,11 +652,9 @@ struct RunSummaryJson {
     path: String,
 }
 
-fn run_history_root(default_config_path: Option<PathBuf>) -> Result<PathBuf> {
-    Ok(load_runtime_config(default_config_path)
-        .map_err(|error| crate::InvalidPlan(format!("{error:#}")))?
-        .logging
-        .run_dir)
+fn read_only_run_history_root(default_config_path: Option<PathBuf>) -> Result<PathBuf> {
+    load_run_inspection_root(default_config_path)
+        .map_err(|error| crate::InvalidPlan(format!("{error:#}")).into())
 }
 
 fn open_run_log(root: &Path, timestamps: bool) -> Result<Arc<RunLogSink>> {
