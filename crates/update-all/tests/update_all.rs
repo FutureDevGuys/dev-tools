@@ -568,7 +568,7 @@ policy_key = "tool_update"
 #[cfg(unix)]
 #[test]
 fn controlled_catalog_failure_summary_keeps_terminal_context() {
-    for stream in ["stdout", "stderr"] {
+    for case in ["stdout", "stderr", "protocol-only"] {
         let home = TempDir::new().unwrap();
         let config_dir = home.path().join("config/update-all");
         let catalog_dir = config_dir.join("catalog.d/local");
@@ -578,14 +578,23 @@ fn controlled_catalog_failure_summary_keeps_terminal_context() {
             "[install]\nauto_update=false\n[engine]\nmode=\"async\"\njobs=\"1\"\n",
         )
         .unwrap();
-        let redirect = if stream == "stderr" { " >&2" } else { "" };
-        let script = format!(
-            "printf 'preparing transaction...\\n'{redirect}; printf 'resource is busy; operation did not start\\n'{redirect}; printf 'The following operations failed: fixture-one,fixture-two\\n'{redirect}; exit 1"
-        );
+        let protocol_only = case == "protocol-only";
+        let (script, protocol_config) = if protocol_only {
+            (
+                r#"printf '%s\n' 'UPDATE_ALL_RESULT {"outcome":"updated","detail":"fixture reported partial work"}'; exit 42"#.to_string(),
+                "result_protocol=1\n",
+            )
+        } else {
+            let redirect = if case == "stderr" { " >&2" } else { "" };
+            let script = format!(
+                "printf 'preparing transaction...\\n'{redirect}; printf 'resource is busy; operation did not start\\n'{redirect}; printf 'The following operations failed: fixture-one,fixture-two\\n'{redirect}; exit 42"
+            );
+            (script, "")
+        };
         fs::write(
             catalog_dir.join("failure.toml"),
             format!(
-                "[tasks.\"local/failure\"]\nlabel=\"Failure summary fixture\"\ncategory=\"maintenance\"\nos=[\"linux\",\"macos\"]\ndetect_mode=\"command_available\"\ncommand=\"sh\"\nargs=[\"-c\",{}]\npolicy_key=\"tool_update\"\n",
+                "[tasks.\"local/failure\"]\nlabel=\"Failure summary fixture\"\ncategory=\"maintenance\"\nos=[\"linux\",\"macos\"]\ndetect_mode=\"command_available\"\ncommand=\"sh\"\nargs=[\"-c\",{}]\npolicy_key=\"tool_update\"\n{protocol_config}",
                 serde_json::to_string(&script).unwrap()
             ),
         )
@@ -604,18 +613,27 @@ fn controlled_catalog_failure_summary_keeps_terminal_context() {
         assert_eq!(artifact["exit_code"], 1);
         assert_eq!(artifact["tasks"][0]["status"], "failed");
         let detail = artifact["tasks"][0]["detail"].as_str().unwrap();
-        assert!(
-            detail.contains("The following operations failed"),
-            "{stream}: {detail}"
-        );
-        assert!(
-            !detail.contains("preparing transaction"),
-            "{stream}: {detail}"
-        );
         let raw = fs::read_to_string(run.join("task-local%2Ffailure.raw.log")).unwrap();
-        assert!(raw.contains("preparing transaction..."));
-        assert!(raw.contains("resource is busy; operation did not start"));
-        assert!(raw.contains("The following operations failed"));
+        if protocol_only {
+            assert_eq!(
+                detail,
+                "command failed (exit code 42) (see task log for full output)"
+            );
+            assert!(raw.contains("fixture reported partial work"));
+        } else {
+            assert!(
+                detail
+                    .starts_with("command failed (exit code 42): The following operations failed"),
+                "{case}: {detail}"
+            );
+            assert!(
+                !detail.contains("preparing transaction"),
+                "{case}: {detail}"
+            );
+            assert!(raw.contains("preparing transaction..."));
+            assert!(raw.contains("resource is busy; operation did not start"));
+            assert!(raw.contains("The following operations failed"));
+        }
     }
 }
 

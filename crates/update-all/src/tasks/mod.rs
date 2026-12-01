@@ -4082,13 +4082,12 @@ fn run_command_task_inner(
                     Some(&before_report_output),
                 ));
             }
-            let failure_text = command_error_summary(&e);
             if interactive_unix_elevation(ctx.host_os, &cmd)
                 || command_forbids_privilege_replay(ctx, &cmd)
             {
                 return Ok(failed_command_result_with_report_sections(
                     spec.label.clone(),
-                    build_command_failure_detail(spec, &cmd, &program, &failure_text),
+                    build_command_failure_detail(spec, &cmd, &program, &command_error_summary(&e)),
                     &cmd,
                     &err_text,
                     Some(&before_report_output),
@@ -4349,7 +4348,7 @@ fn run_command_task_inner(
                 } else {
                     return Ok(failed_command_result_with_report_sections(
                         spec.label.clone(),
-                        build_command_failure_detail(spec, &cmd, &program, &failure_text),
+                        build_final_command_failure_detail(&cmd, &program, &e),
                         &cmd,
                         &err_text,
                         Some(&before_report_output),
@@ -6166,6 +6165,11 @@ fn command_error_summary(error: &anyhow::Error) -> String {
     if process_timed_out(error) {
         return error.to_string();
     }
+    captured_command_error_summary(error)
+        .unwrap_or_else(|| concise_command_failure_text(&error.to_string()))
+}
+
+fn captured_command_error_summary(error: &anyhow::Error) -> Option<String> {
     let stderr = process_error_stderr(error).map(strip_progress_output);
     let output = process_exit_output(error).map(strip_progress_output);
     if let Some(cause) = stderr
@@ -6173,16 +6177,13 @@ fn command_error_summary(error: &anyhow::Error) -> String {
         .and_then(last_command_error_line)
         .or_else(|| output.as_deref().and_then(last_command_error_line))
     {
-        return bounded_structured_text(cause);
+        return Some(bounded_structured_text(cause));
     }
-    if let Some(output) = stderr
+    stderr
         .as_deref()
         .filter(|text| !text.is_empty())
         .or_else(|| output.as_deref().filter(|text| !text.is_empty()))
-    {
-        return concise_command_failure_text(output);
-    }
-    concise_command_failure_text(&error.to_string())
+        .map(concise_command_failure_text)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6318,6 +6319,31 @@ fn build_command_failure_detail(
     program: &str,
     err_text: &str,
 ) -> String {
+    format_command_failure_detail(cmd, program, err_text, None)
+}
+
+fn build_final_command_failure_detail(
+    cmd: &CommandTask,
+    program: &str,
+    error: &anyhow::Error,
+) -> String {
+    let captured = captured_command_error_summary(error);
+    let exit_code = captured
+        .as_ref()
+        .filter(|_| !command_needs_sudo_session(cmd))
+        .and(error.downcast_ref::<ProcessExitError>())
+        .and_then(|exit| exit.code.parse::<i32>().ok())
+        .filter(|&code| code != 0);
+    let cause = captured.unwrap_or_else(|| concise_command_failure_text(&error.to_string()));
+    format_command_failure_detail(cmd, program, &cause, exit_code)
+}
+
+fn format_command_failure_detail(
+    cmd: &CommandTask,
+    program: &str,
+    err_text: &str,
+    exit_code: Option<i32>,
+) -> String {
     let class = classify_runtime_failure(err_text, cmd.requires_elevation);
     if cmd.requires_elevation && class == RuntimeFailureClass::SudoSessionUnavailable {
         if cfg!(target_os = "linux") && !cmd.external_window {
@@ -6372,10 +6398,13 @@ common fixes: close locking processes (for example uv.exe), run `winget source r
 then retry `winget upgrade --all --scope {scope}`"
         );
     }
-    bounded_structured_text(&format!(
-        "command failed: {} (see task log for full output)",
-        concise_command_failure_text(err_text)
-    ))
+    let cause = concise_command_failure_text(err_text);
+    let detail = match exit_code {
+        Some(code) if cause == "command failed" => format!("command failed (exit code {code})"),
+        Some(code) => format!("command failed (exit code {code}): {cause}"),
+        None => format!("command failed: {cause}"),
+    };
+    bounded_structured_text(&format!("{detail} (see task log for full output)"))
 }
 
 fn summarize_winget_failure(err_text: &str) -> Option<String> {
