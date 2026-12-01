@@ -116,8 +116,7 @@ fn inspection_does_not_require_an_explicit_updater_catalog() {
     for args in [
         ["config", "validate", "--strict"].as_slice(),
         ["runs", "prune", "--dry-run"].as_slice(),
-        ["restore", "--json"].as_slice(),
-        ["resume", id, "--json"].as_slice(),
+        ["rename", id, "must stay unchanged"].as_slice(),
     ] {
         let out = f.run(args);
         assert_eq!(out.status.code(), Some(3), "{out:?}");
@@ -153,18 +152,91 @@ fn inspection_does_not_require_a_discovered_updater_catalog() {
 }
 
 #[test]
-fn inspection_preserves_primary_config_errors() {
+fn legacy_history_does_not_require_updater_catalogs() {
+    for discovered in [false, true] {
+        let f = Fixture::new();
+        let id = "a7c4ed1d-4950-4721-90a8-ef4bac9d3226";
+        let artifact = r#"{"tasks":[],"exit_code":0}"#;
+        f.entry_with_identity("retained", id, "shared name", "completed", artifact);
+        let older_id = "3a5cd2cc-be48-4006-b630-6cce99a110b2";
+        let older = f
+            .entry_with_identity("older", older_id, "shared name", "completed", artifact)
+            .join("run-meta.json");
+        let mut metadata: Value = serde_json::from_slice(&fs::read(&older).unwrap()).unwrap();
+        metadata["updated_unix_ms"] = json!(0);
+        fs::write(older, metadata.to_string()).unwrap();
+
+        let commands: &[(&[&str], i32)] = &[
+            (&["restore", "--limit", "1", "--json"], 0),
+            (&["restore", "shared name", "--json"], 0),
+            (&["restore"], 0),
+            (&["resume", id, "--json"], 0),
+            (&["resume", "shared name", "--json"], 0),
+            (&["resume", "retained"], 0),
+            (&["resume", "unmatched", "--json"], 1),
+        ];
+        let expected: Vec<_> = commands
+            .iter()
+            .map(|(args, status)| {
+                let out = f.run(args);
+                assert_eq!(out.status.code(), Some(*status), "{args:?}: {out:?}");
+                out
+            })
+            .collect();
+        let limited: Value = serde_json::from_slice(&expected[0].stdout).unwrap();
+        assert_eq!(limited.as_array().unwrap().len(), 1);
+        assert_eq!(limited[0]["run_id"], id);
+        let ambiguity: Value = serde_json::from_slice(&expected[4].stdout).unwrap();
+        assert_eq!(ambiguity["run_id"], id);
+        assert!(String::from_utf8_lossy(&expected[4].stderr).contains("multiple runs matched"));
+
+        if discovered {
+            let namespace = f.root.path().join("catalog.d/local");
+            fs::create_dir_all(&namespace).unwrap();
+            fs::write(namespace.join("broken.toml"), "[incomplete\n").unwrap();
+        } else {
+            let logging = fs::read_to_string(&f.config).unwrap();
+            fs::write(
+                &f.config,
+                format!("{logging}\n[updaters]\ncatalogs = [\"missing.toml\"]\n"),
+            )
+            .unwrap();
+        }
+
+        let before = snapshot(f.root.path());
+        for ((args, status), previous) in commands.iter().zip(expected) {
+            let out = f.run(args);
+            assert_eq!(
+                out.status.code(),
+                Some(*status),
+                "discovered={discovered}: {args:?}: {out:?}"
+            );
+            assert_eq!(out.stdout, previous.stdout, "{args:?}");
+            assert_eq!(out.stderr, previous.stderr, "{args:?}");
+        }
+        assert_eq!(snapshot(f.root.path()), before);
+    }
+}
+
+#[test]
+fn read_only_history_preserves_primary_config_errors() {
     let f = Fixture::new();
     f.entry("retained", r#"{"tasks":[],"exit_code":0}"#);
     let check = |expected: &str| {
         let before = snapshot(f.root.path());
-        let out = f.run(&["runs", "inspect", "--json"]);
-        assert_eq!(out.status.code(), Some(3), "{out:?}");
-        assert!(out.stdout.is_empty(), "{out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains(expected),
-            "{out:?}"
-        );
+        for args in [
+            ["runs", "inspect", "--json"].as_slice(),
+            ["restore", "--json"].as_slice(),
+            ["resume", "retained", "--json"].as_slice(),
+        ] {
+            let out = f.run(args);
+            assert_eq!(out.status.code(), Some(3), "{out:?}");
+            assert!(out.stdout.is_empty(), "{out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(expected),
+                "{out:?}"
+            );
+        }
         assert_eq!(snapshot(f.root.path()), before);
     };
 
