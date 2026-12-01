@@ -1719,13 +1719,47 @@ fn parse_core_config_values(parsed: &FileConfig) -> Result<ParsedCoreConfig> {
     })
 }
 
-pub fn load_runtime_config(config_path_cli: Option<PathBuf>) -> Result<RuntimeConfig> {
+fn load_file_config(config_path_cli: Option<PathBuf>) -> Result<(Option<PathBuf>, FileConfig)> {
     let resolved_path = resolve_config_path(config_path_cli)?;
     let parsed = if let Some(path) = &resolved_path {
         parse_file_config(path)?
     } else {
         FileConfig::default()
     };
+    Ok((resolved_path, parsed))
+}
+
+fn configured_run_root(logging: Option<&FileLoggingConfig>) -> PathBuf {
+    logging
+        .and_then(|config| config.run_dir.as_deref())
+        .map(expand_tilde_path)
+        .unwrap_or_else(default_run_root)
+}
+
+fn parse_completion_config(config: FileCompletionConfig) -> Result<CompletionConfig> {
+    let tools = parse_completion_tool_configs(config.tools)?;
+    let shells = config.shells.unwrap_or_default();
+    if !shells.is_empty() {
+        crate::completions::resolve_completion_shells(&shells, &[])
+            .context("validate completions.shells")?;
+    }
+    Ok(CompletionConfig {
+        tools,
+        shells,
+        retention_prior_snapshots: config.retention_prior_snapshots.unwrap_or(3),
+        retention_min_age_hours: config.retention_min_age_hours.unwrap_or(24),
+    })
+}
+
+pub(crate) fn load_run_inspection_root(config_path_cli: Option<PathBuf>) -> Result<PathBuf> {
+    let (_, parsed) = load_file_config(config_path_cli)?;
+    parse_core_config_values(&parsed)?;
+    parse_completion_config(parsed.completions.unwrap_or_default())?;
+    Ok(configured_run_root(parsed.logging.as_ref()))
+}
+
+pub fn load_runtime_config(config_path_cli: Option<PathBuf>) -> Result<RuntimeConfig> {
+    let (resolved_path, parsed) = load_file_config(config_path_cli)?;
     let core_config = parse_core_config_values(&parsed)?;
 
     let mut task_map = BTreeMap::new();
@@ -1743,7 +1777,6 @@ pub fn load_runtime_config(config_path_cli: Option<PathBuf>) -> Result<RuntimeCo
 
     let updater_cfg = parsed.updaters.unwrap_or_default();
     let bootstrap_cfg = parsed.bootstrap.unwrap_or_default();
-    let completion_cfg = parsed.completions.unwrap_or_default();
     let FileUpdaterConfig {
         run_all_detected,
         include,
@@ -1762,13 +1795,7 @@ pub fn load_runtime_config(config_path_cli: Option<PathBuf>) -> Result<RuntimeCo
         .privilege_mode
         .unwrap_or(PrivilegeMode::PromptTty);
     let default_windows_foundations = default_windows_foundation_ids()?;
-
-    let custom_completion_tools = parse_completion_tool_configs(completion_cfg.tools)?;
-    let completion_shells = completion_cfg.shells.unwrap_or_default();
-    if !completion_shells.is_empty() {
-        crate::completions::resolve_completion_shells(&completion_shells, &[])
-            .context("validate completions.shells")?;
-    }
+    let completions = parse_completion_config(parsed.completions.unwrap_or_default())?;
 
     Ok(RuntimeConfig {
         ui: UiConfig {
@@ -1848,11 +1875,7 @@ pub fn load_runtime_config(config_path_cli: Option<PathBuf>) -> Result<RuntimeCo
             retry_once: interactive.and_then(|i| i.retry_once).unwrap_or(true),
         },
         logging: LoggingConfig {
-            run_dir: parsed
-                .logging
-                .as_ref()
-                .and_then(|l| l.run_dir.clone().map(|p| expand_tilde_path(&p)))
-                .unwrap_or_else(default_run_root),
+            run_dir: configured_run_root(parsed.logging.as_ref()),
             retention_max_age_days: parsed
                 .logging
                 .as_ref()
@@ -1911,12 +1934,7 @@ pub fn load_runtime_config(config_path_cli: Option<PathBuf>) -> Result<RuntimeCo
                     .unwrap_or(default_windows_foundations),
             },
         },
-        completions: CompletionConfig {
-            tools: custom_completion_tools,
-            shells: completion_shells,
-            retention_prior_snapshots: completion_cfg.retention_prior_snapshots.unwrap_or(3),
-            retention_min_age_hours: completion_cfg.retention_min_age_hours.unwrap_or(24),
-        },
+        completions,
         source_path: resolved_path,
     })
 }

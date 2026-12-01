@@ -1,7 +1,7 @@
 use crate::completions::CompletionSyncArgs;
 use crate::config::{
-    init_config_file, load_runtime_config, parse_engine_mode, parse_ui_mode, validate_config,
-    DashboardQuitBehavior as ConfigDashboardQuitBehavior,
+    init_config_file, load_run_inspection_root, load_runtime_config, parse_engine_mode,
+    parse_ui_mode, validate_config, DashboardQuitBehavior as ConfigDashboardQuitBehavior,
     MouseRowStrideMode as ConfigMouseRowStrideMode, RuntimeConfig, TaskPolicy,
 };
 use crate::logging::RunLogSink;
@@ -528,11 +528,11 @@ impl RestoreCli {
 
 impl RunsCli {
     fn run(self, default_config_path: Option<PathBuf>) -> Result<()> {
-        let runtime = load_runtime_config(default_config_path)
-            .map_err(|error| crate::InvalidPlan(format!("{error:#}")))?;
         match self.command {
             RunsCommand::Inspect(cli) => {
                 use crate::runs::RunInspectionQuery;
+                let root = load_run_inspection_root(default_config_path)
+                    .map_err(|error| crate::InvalidPlan(format!("{error:#}")))?;
                 let query = match (cli.query.as_deref(), cli.by) {
                     (Some(query), Some(RunInspectionField::Uuid)) => {
                         RunInspectionQuery::Uuid(query)
@@ -543,7 +543,7 @@ impl RunsCli {
                     (Some(query), None) => RunInspectionQuery::Auto(query),
                     (None, _) => RunInspectionQuery::All,
                 };
-                let report = crate::runs::inspect_runs(&runtime.logging.run_dir, query)?;
+                let report = crate::runs::inspect_runs(&root, query)?;
                 if cli.json {
                     crate::ua_outln!("{}", serde_json::to_string_pretty(&report)?);
                 } else {
@@ -569,6 +569,8 @@ impl RunsCli {
                 Ok(())
             }
             RunsCommand::Prune(cli) => {
+                let runtime = load_runtime_config(default_config_path)
+                    .map_err(|error| crate::InvalidPlan(format!("{error:#}")))?;
                 let report = crate::runs::prune_runs(
                     &runtime.logging.run_dir,
                     crate::runs::RunRetentionPolicy {
