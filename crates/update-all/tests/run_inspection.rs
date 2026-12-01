@@ -503,6 +503,170 @@ fn inspection_reports_unknown_without_rewriting_evidence() {
 }
 
 #[test]
+fn inspection_and_legacy_history_reject_duplicate_observed_artifact_fields() {
+    let f = Fixture::new();
+    let duplicates = [
+        (
+            "summary-last-clean",
+            r#"{"schema_version":1,"tasks":[{"status":"failed"}],"exit_code":1,"tasks":[],"exit_code":0}"#,
+        ),
+        (
+            "summary-last-failure",
+            r#"{"schema_version":1,"tasks":[],"exit_code":0,"tasks":[{"status":"failed"}],"exit_code":1}"#,
+        ),
+        (
+            "identical-exit",
+            r#"{"tasks":[],"exit_code":0,"exit_code":0}"#,
+        ),
+        (
+            "null-first-exit",
+            r#"{"tasks":[],"exit_code":null,"exit_code":0}"#,
+        ),
+        (
+            "duplicate-timing",
+            r#"{"tasks":[],"tasks_elapsed_ms":19,"tasks_elapsed_ms":0}"#,
+        ),
+        (
+            "version-last-v1",
+            r#"{"schema_version":2,"schema_version":1,"tasks":[]}"#,
+        ),
+        (
+            "version-last-future",
+            r#"{"schema_version":1,"schema_version":2,"tasks":[]}"#,
+        ),
+        (
+            "duplicate-task-status",
+            r#"{"tasks":[{"status":"failed","\u0073tatus":"completed"}],"exit_code":0}"#,
+        ),
+        (
+            "duplicate-issue-flag",
+            r#"{"tasks":[{"status":"completed","completed_with_issues":true,"completed_with_issues":false}]}"#,
+        ),
+        (
+            "duplicate-advisories",
+            r#"{"tasks":[{"status":"completed","advisories":[{"severity":"error"}],"advisories":[]}]}"#,
+        ),
+        (
+            "duplicate-advisory-severity",
+            r#"{"tasks":[{"status":"completed","advisories":[{"severity":"error","severity":"info"}]}]}"#,
+        ),
+        (
+            "duplicate-advisory-code",
+            r#"{"tasks":[{"status":"completed","advisories":[{"severity":"info","code":"deferred","code":"notice"}]}]}"#,
+        ),
+        (
+            "duplicate-sections",
+            r#"{"tasks":[{"status":"completed","report_sections":[{"rows":[{"status":"failed"}]}],"report_sections":[]}]}"#,
+        ),
+        (
+            "duplicate-rows",
+            r#"{"tasks":[{"status":"completed","report_sections":[{"rows":[{"status":"failed"}],"rows":[]}]}]}"#,
+        ),
+        (
+            "duplicate-row-status",
+            r#"{"tasks":[{"status":"completed","report_sections":[{"rows":[{"status":"failed","status":"passed"}]}]}]}"#,
+        ),
+    ];
+    for (name, artifact) in duplicates {
+        f.entry_with_identity(name, name, name, "failed", artifact);
+    }
+
+    let before = snapshot(f.root.path());
+    let inspect = f.inspect(&[]);
+    let rows = inspect.as_array().unwrap();
+    assert_eq!(rows.len(), duplicates.len());
+    for row in rows {
+        assert_eq!(row["metadata_status"], "loaded", "{row}");
+        assert_eq!(row["recorded_status"], "failed", "{row}");
+        assert_eq!(row["run_artifact_status"], "malformed", "{row}");
+        assert_eq!(row["evidence_status"], "incomplete", "{row}");
+        for fact in ["task_count", "issue_count", "exit_code"] {
+            assert!(row[fact].is_null(), "{row}");
+        }
+    }
+
+    let restored = f.run(&["restore", "--json"]);
+    assert!(restored.status.success(), "{restored:?}");
+    assert!(restored.stderr.is_empty(), "{restored:?}");
+    let stored: Vec<Value> = serde_json::from_slice(&restored.stdout).unwrap();
+    assert_eq!(stored.len(), duplicates.len());
+    for row in &stored {
+        assert_eq!(row["status"], "failed", "{row}");
+        assert_eq!(row["run_json_status"], "malformed", "{row}");
+        for fact in ["task_count", "issue_count", "exit_code", "elapsed_ms"] {
+            assert!(row[fact].is_null(), "{row}");
+        }
+    }
+    let resumed = f.run(&["resume", "summary-last-clean", "--json"]);
+    assert!(resumed.status.success(), "{resumed:?}");
+    let selected: Value = serde_json::from_slice(&resumed.stdout).unwrap();
+    assert_eq!(
+        stored
+            .iter()
+            .find(|row| row["run_id"] == "summary-last-clean"),
+        Some(&selected)
+    );
+    let plain = f.run(&["resume", "summary-last-clean"]);
+    assert!(plain.status.success(), "{plain:?}");
+    let plain = String::from_utf8(plain.stdout).unwrap();
+    assert!(plain.contains("Run artifact: malformed"), "{plain}");
+    assert!(plain.contains("Issue count: ?"), "{plain}");
+    assert_eq!(snapshot(f.root.path()), before);
+}
+
+#[test]
+fn inspection_accepts_legacy_and_ignores_unobserved_artifact_fields() {
+    let f = Fixture::new();
+    let fixtures = [
+        (
+            "legacy",
+            r#"{"tasks":[{"status":"skipped"}],"exit_code":null,"tasks_elapsed_ms":"unavailable"}"#,
+            "loaded",
+        ),
+        (
+            "extension",
+            r#"{"schema_version":1,"tasks":[{"status":"completed","unknown":{"status":"first","status":"second"},"arbitrary":1,"arbitrary":2,"advisories":[{"severity":"info","code":"deferred","ext":true,"ext":false}]}],"exit_code":0,"issue_count":100,"issue_count":0}"#,
+            "loaded",
+        ),
+        (
+            "future",
+            r#"{"schema_version":2,"tasks":{"future_shape":true},"tasks":{"valid_for_future":true}}"#,
+            "unsupported",
+        ),
+        (
+            "explicit-null-version",
+            r#"{"schema_version":null,"tasks":[]}"#,
+            "unsupported",
+        ),
+    ];
+    for (name, artifact, _) in fixtures {
+        f.entry(name, artifact);
+    }
+
+    let before = snapshot(f.root.path());
+    for (name, _, expected) in fixtures {
+        let rows = f.inspect(&[name]);
+        let row = &rows[0];
+        assert_eq!(row["run_artifact_status"], expected, "{row}");
+        if expected == "unsupported" {
+            assert_eq!(row["evidence_status"], "incomplete", "{row}");
+            assert!(row["task_count"].is_null(), "{row}");
+        } else {
+            assert_eq!(row["evidence_status"], "available", "{row}");
+            assert_eq!(row["task_count"], 1, "{row}");
+            if name == "extension" {
+                assert_eq!(row["issue_count"], 1, "{row}");
+                assert_eq!(row["exit_code"], 0, "{row}");
+            } else {
+                assert_eq!(row["issue_count"], 0, "{row}");
+                assert!(row["exit_code"].is_null(), "{row}");
+            }
+        }
+    }
+    assert_eq!(snapshot(f.root.path()), before);
+}
+
+#[test]
 fn wrong_shaped_artifacts_are_not_successful_empty_runs() {
     let f = Fixture::new();
     for (i, artifact) in [
