@@ -131,17 +131,17 @@ pub fn activation_audit(intercept_dir: &Path) -> ActivationAudit {
         .map(|path| env::split_paths(&path).collect())
         .unwrap_or_default();
     let canonical_intercept = fs::canonicalize(intercept_dir).ok();
+    let is_intercept_path = |entry: &Path| match &canonical_intercept {
+        Some(canonical) => fs::canonicalize(entry).is_ok_and(|entry| &entry == canonical),
+        None => entry == intercept_dir,
+    };
     let path_occurrences = path_entries
         .iter()
-        .filter(|entry| {
-            fs::canonicalize(entry).ok() == canonical_intercept
-                || (canonical_intercept.is_none() && *entry == intercept_dir)
-        })
+        .filter(|entry| is_intercept_path(entry))
         .count();
-    let first_is_intercept = path_entries.first().is_some_and(|entry| {
-        fs::canonicalize(entry).ok() == canonical_intercept
-            || (canonical_intercept.is_none() && entry == intercept_dir)
-    });
+    let first_is_intercept = path_entries
+        .first()
+        .is_some_and(|entry| is_intercept_path(entry));
     let persistent_activation_files = persistent_activation_files(intercept_dir);
     let path_state = if path_occurrences > 1 {
         "duplicate_intercept_path"
