@@ -85,6 +85,113 @@ impl Fixture {
 }
 
 #[test]
+fn inspection_does_not_require_an_explicit_updater_catalog() {
+    let f = Fixture::new();
+    let id = "a7c4ed1d-4950-4721-90a8-ef4bac9d3226";
+    f.entry_with_identity(
+        "chosen-run",
+        id,
+        "kept run",
+        "completed",
+        r#"{"tasks":[],"exit_code":0}"#,
+    );
+    let logging = fs::read_to_string(&f.config).unwrap();
+    fs::write(
+        &f.config,
+        format!("{logging}\n[updaters]\ncatalogs = [\"portable catalog.toml\"]\n"),
+    )
+    .unwrap();
+    let catalog = f.root.path().join("portable catalog.toml");
+    fs::write(&catalog, "schema_version = 1\n").unwrap();
+    let expected = f.inspect(&[id, "--by", "uuid"]);
+    assert_eq!(expected[0]["run_id"], id);
+    assert_eq!(expected[0]["directory_name"], "chosen-run");
+    assert_eq!(expected[0]["evidence_status"], "available");
+
+    fs::remove_file(&catalog).unwrap();
+    let before = snapshot(f.root.path());
+    assert_eq!(f.inspect(&[id, "--by", "uuid"]), expected);
+    assert_eq!(f.inspect(&["chosen-run"]), expected);
+
+    for args in [
+        ["config", "validate", "--strict"].as_slice(),
+        ["runs", "prune", "--dry-run"].as_slice(),
+        ["restore", "--json"].as_slice(),
+        ["resume", id, "--json"].as_slice(),
+    ] {
+        let out = f.run(args);
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("portable catalog.toml"));
+    }
+    assert_eq!(snapshot(f.root.path()), before);
+}
+
+#[test]
+fn inspection_does_not_require_a_discovered_updater_catalog() {
+    let f = Fixture::new();
+    f.entry("retained", r#"{"tasks":[],"exit_code":0}"#);
+    let expected = f.inspect(&[]);
+    let expected_plain = f.run(&["runs", "inspect"]).stdout;
+
+    let catalog_dir = f.root.path().join("catalog.d/local");
+    fs::create_dir_all(&catalog_dir).unwrap();
+    let catalog = catalog_dir.join("workspace.toml");
+    fs::write(&catalog, "[incomplete\n").unwrap();
+    let before = snapshot(f.root.path());
+
+    assert_eq!(f.inspect(&[]), expected);
+    let plain = f.run(&["runs", "inspect"]);
+    assert!(plain.status.success(), "{plain:?}");
+    assert!(plain.stderr.is_empty(), "{plain:?}");
+    assert_eq!(plain.stdout, expected_plain);
+
+    let validation = f.run(&["config", "validate", "--strict"]);
+    assert_eq!(validation.status.code(), Some(3), "{validation:?}");
+    assert!(String::from_utf8_lossy(&validation.stderr).contains("workspace.toml"));
+    assert_eq!(snapshot(f.root.path()), before);
+}
+
+#[test]
+fn inspection_preserves_primary_config_errors() {
+    let f = Fixture::new();
+    f.entry("retained", r#"{"tasks":[],"exit_code":0}"#);
+    let check = |expected: &str| {
+        let before = snapshot(f.root.path());
+        let out = f.run(&["runs", "inspect", "--json"]);
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(expected),
+            "{out:?}"
+        );
+        assert_eq!(snapshot(f.root.path()), before);
+    };
+
+    let logging = fs::read_to_string(&f.config).unwrap();
+    for (content, expected) in [
+        ("[logging\n".to_string(), "parse config"),
+        ("[logging]\nrun_dir = 17\n".to_string(), "run_dir"),
+        (
+            format!("{logging}\n[ui]\nmode = \"invalid\"\n"),
+            "invalid ui.mode",
+        ),
+        (
+            format!("{logging}\n[completions]\nshells = [\"bash\", \"all\"]\n"),
+            "validate completions.shells",
+        ),
+    ] {
+        fs::write(&f.config, content).unwrap();
+        check(expected);
+    }
+
+    fs::remove_file(&f.config).unwrap();
+    check("config file not found");
+    fs::create_dir(&f.config).unwrap();
+    check("config path is not a regular file");
+}
+
+#[test]
 fn corrupt_neighbor_does_not_hide_healthy_history() {
     let f = Fixture::new();
     f.entry("healthy", r#"{"tasks":[],"exit_code":0}"#);
