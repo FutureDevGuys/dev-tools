@@ -55,11 +55,32 @@ impl Fixture {
         child.wait_with_output().unwrap()
     }
     fn entry(&self, name: &str, artifact: &str) -> PathBuf {
+        self.entry_with_identity(name, name, name, "completed", artifact)
+    }
+
+    fn entry_with_identity(
+        &self,
+        name: &str,
+        run_id: &str,
+        display_name: &str,
+        status: &str,
+        artifact: &str,
+    ) -> PathBuf {
         let dir = self.root.path().join("runs").join(name);
         fs::create_dir(&dir).unwrap();
-        fs::write(dir.join("run-meta.json"), json!({"schema_version":1,"run_id":name,"display_name":name,"created_unix_ms":1,"updated_unix_ms":1,"status":"completed","run_dir":dir,"pid":1,"host_os":"linux","ui_mode":"plain","engine_mode":"async","selected_tasks":["npm"]}).to_string()).unwrap();
+        fs::write(dir.join("run-meta.json"), json!({"schema_version":1,"run_id":run_id,"display_name":display_name,"created_unix_ms":1,"updated_unix_ms":1,"status":status,"run_dir":dir,"pid":1,"host_os":"linux","ui_mode":"plain","engine_mode":"async","selected_tasks":["npm"]}).to_string()).unwrap();
         fs::write(dir.join("run.json"), artifact).unwrap();
         dir
+    }
+
+    fn inspect(&self, args: &[&str]) -> Value {
+        let args = [["runs", "inspect", "--json"].as_slice(), args].concat();
+        let out = self.run(&args);
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["schema"], "update-all-run-inspection-v1");
+        report["runs"].clone()
     }
 }
 
@@ -148,6 +169,133 @@ fn non_utf8_archive_path_does_not_hide_run_inspection_json() {
         .unwrap();
     assert_eq!(restored_archive["path"], archived_row["path"]);
     assert_eq!(snapshot(fixture.root.path()), before);
+}
+
+#[test]
+fn explicit_selectors_resolve_competing_directory_names() {
+    let old_id = "a7c4ed1d-4950-4721-90a8-ef4bac9d3226";
+    let failed_id = "3a5cd2cc-be48-4006-b630-6cce99a110b2";
+    let display_name = "weekly refresh";
+    for (field, query) in [("uuid", failed_id), ("display-name", display_name)] {
+        let f = Fixture::new();
+        let shadow = f.entry_with_identity(
+            query,
+            old_id,
+            "ordinary archive",
+            "completed",
+            r#"{"schema_version":1,"tasks":[{"status":"completed"}],"exit_code":0}"#,
+        );
+        let failed_dir = f.entry_with_identity(
+            "run-failed",
+            failed_id,
+            display_name,
+            "failed",
+            r#"{"schema_version":1,"tasks":[{"status":"failed"}],"exit_code":1}"#,
+        );
+        let before = snapshot(f.root.path());
+
+        let all = f.inspect(&[]);
+        assert_eq!(all.as_array().unwrap().len(), 2);
+        let positional = f.inspect(&[query]);
+        let selected = f.inspect(&[query, "--by", field]);
+        assert_eq!(positional.as_array().unwrap().len(), 1);
+        assert_eq!(positional[0]["run_id"], old_id);
+        assert_eq!(positional[0]["exit_code"], 0);
+        assert_eq!(selected, f.inspect(&["run-failed"]));
+        assert_eq!(selected[0]["run_id"], failed_id);
+        assert_eq!(selected[0]["recorded_status"], "failed");
+        assert_eq!(selected[0]["exit_code"], 1);
+        assert_eq!(selected[0]["issue_count"], 1);
+        let absolute = f.run(&["runs", "inspect", failed_dir.to_str().unwrap(), "--json"]);
+        assert_eq!(absolute.status.code(), Some(1), "{absolute:?}");
+        assert!(absolute.stdout.is_empty(), "{absolute:?}");
+        assert_eq!(snapshot(f.root.path()), before);
+
+        fs::write(shadow.join("run-meta.json"), "{").unwrap();
+        let before = snapshot(f.root.path());
+        let damaged = f.inspect(&[query]);
+        assert_eq!(damaged.as_array().unwrap().len(), 1);
+        assert_eq!(damaged[0]["metadata_status"], "malformed");
+        assert!(damaged[0]["run_id"].is_null());
+        assert_eq!(f.inspect(&[query, "--by", field]), selected);
+        assert_eq!(snapshot(f.root.path()), before);
+    }
+}
+
+#[test]
+fn explicit_selectors_match_one_valid_field_and_keep_all_matching_runs() {
+    let f = Fixture::new();
+    let id = "a7c4ed1d-4950-4721-90a8-ef4bac9d3226";
+    let other_id = "3a5cd2cc-be48-4006-b630-6cce99a110b2";
+    let malformed_id = "bdb5f63f-fa1f-4c05-ae9f-d84f8453a75f";
+    let artifact = r#"{"tasks":[],"exit_code":0}"#;
+    f.entry_with_identity("a", id, "first", "completed", artifact);
+    f.entry_with_identity("b", id, id, "completed", artifact);
+    f.entry_with_identity("c", other_id, id, "completed", artifact);
+    let ambiguous = f
+        .entry_with_identity("ambiguous", id, id, "completed", artifact)
+        .join("run-meta.json");
+    let original = fs::read_to_string(&ambiguous).unwrap();
+    fs::write(
+        ambiguous,
+        format!(
+            r#"{},"run_id":"{other_id}"}}"#,
+            original.strip_suffix('}').unwrap()
+        ),
+    )
+    .unwrap();
+    let malformed = f
+        .entry_with_identity(malformed_id, malformed_id, id, "completed", artifact)
+        .join("run-meta.json");
+    fs::write(malformed, "{").unwrap();
+    let before = snapshot(f.root.path());
+
+    let valid_directories = |args: &[&str]| {
+        f.inspect(args)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["directory_name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(valid_directories(&[id, "--by", "uuid"]), ["a", "b"]);
+    assert_eq!(valid_directories(&["--by", "display-name", id]), ["b", "c"]);
+    assert_eq!(valid_directories(&[id]), ["a", "b", "c"]);
+    assert_eq!(valid_directories(&["b"]), ["b"]);
+    assert_eq!(
+        f.inspect(&[malformed_id])[0]["metadata_status"],
+        "malformed"
+    );
+    for query in [malformed_id.to_string(), id.to_ascii_uppercase()] {
+        let out = f.run(&["runs", "inspect", &query, "--by", "uuid", "--json"]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr)
+            .contains("no run matched the exact inspection query"));
+    }
+    assert_eq!(snapshot(f.root.path()), before);
+}
+
+#[test]
+fn inspection_help_and_explicit_selector_usage() {
+    let f = Fixture::new();
+    let out = f.run(&["runs", "inspect", "--help"]);
+    assert!(out.status.success(), "{out:?}");
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("--by <BY>"), "{help}");
+    assert!(
+        help.contains("uuid") && help.contains("display-name"),
+        "{help}"
+    );
+    assert!(help.contains("takes precedence"), "{help}");
+    for args in [
+        ["--by", "uuid", "--json"],
+        ["--by", "directory", "anything"],
+    ] {
+        let out = f.run(&[["runs", "inspect"].as_slice(), &args].concat());
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+    }
 }
 
 #[test]
@@ -413,6 +561,12 @@ fn exact_directory_inspection_works_beside_large_unrelated_history() {
     );
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result["runs"].as_array().unwrap().len(), 1);
+    for field in ["uuid", "display-name"] {
+        let exact_field = f.run(&["runs", "inspect", "target", "--by", field, "--json"]);
+        assert_eq!(exact_field.status.code(), Some(1), "{exact_field:?}");
+        assert!(exact_field.stdout.is_empty(), "{exact_field:?}");
+        assert!(String::from_utf8_lossy(&exact_field.stderr).contains("64 MiB observation bound"));
+    }
 }
 
 #[test]

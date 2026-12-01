@@ -82,16 +82,30 @@ restart flag, and incomplete evidence always prevents an automatic restart.
 
 Use `update-all runs inspect [QUERY] --json` to inspect local run metadata and
 final artifacts without repairs, package commands, network access, or replay.
-QUERY is an exact recorded UUID/display name or observed directory name. The
-`update-all-run-inspection-v1` result distinguishes missing, malformed,
+With no query, it lists observed runs. An exact directory basename takes
+precedence over recorded UUID or display-name matches in other directories.
+If no exact directory exists, the query matches either recorded field.
+
+To avoid a directory-name collision, select only the recorded field:
+
+```sh
+update-all runs inspect 3a5cd2cc-be48-4006-b630-6cce99a110b2 --by uuid --json
+update-all runs inspect "weekly refresh" --by display-name --json
+```
+
+These case-sensitive matches use valid metadata, and return every matching
+record when the field is repeated. To inspect one observed directory directly,
+use its `directory_name` basename without `--by`, not its absolute `path`.
+
+The `update-all-run-inspection-v1` result distinguishes missing, malformed,
 unreadable, unsafe, oversized and unsupported evidence. Unknown facts are null.
 `evidence_status: available` means the two artifacts are readable and supported,
 not that the run completed or packages are healthy; journal consistency is not
 checked. Human inspection shows the recorded metadata status, escapes directory
 names and uses `?` for unknown counts. JSON `path` is display text, as in
 `restore` and `resume`. If a native path cannot be represented verbatim in
-UTF-8, the report uses replacement characters; use a recorded run UUID rather
-than the displayed path for an exact inspection.
+UTF-8, the report uses replacement characters; use a recorded run UUID with
+`--by uuid` rather than the displayed path for an exact inspection.
 
 `restore` and `resume` also use null task/issue counts (rather than misleading
 zero) for unavailable final evidence. Healthy legacy results remain equivalent.
