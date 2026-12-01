@@ -1,7 +1,7 @@
 //! Run history indexing and lookup for persisted update-all artifacts.
 
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
@@ -437,6 +437,58 @@ fn read_run_summary(path: &Path) -> Result<Option<RunSummary>> {
     )))
 }
 
+// A Value collapses duplicate members. Check only the fields history observes,
+// without requiring the writer's full schema or validating unknown extensions.
+#[derive(Deserialize)]
+struct RunArtifactSchemaField {
+    #[serde(rename = "schema_version")]
+    _schema_version: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct RunArtifactEvidenceFields {
+    #[serde(rename = "schema_version")]
+    _schema_version: Option<IgnoredAny>,
+    #[serde(rename = "tasks")]
+    _tasks: Vec<RunTaskEvidenceFields>,
+    #[serde(rename = "exit_code")]
+    _exit_code: Option<IgnoredAny>,
+    #[serde(rename = "tasks_elapsed_ms")]
+    _tasks_elapsed_ms: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct RunTaskEvidenceFields {
+    #[serde(rename = "status")]
+    _status: IgnoredAny,
+    #[serde(rename = "completed_with_issues")]
+    _completed_with_issues: Option<IgnoredAny>,
+    #[serde(rename = "advisories")]
+    _advisories: Option<Vec<RunAdvisoryEvidenceFields>>,
+    #[serde(rename = "report_sections")]
+    _report_sections: Option<Vec<RunReportSectionEvidenceFields>>,
+}
+
+#[derive(Deserialize)]
+struct RunAdvisoryEvidenceFields {
+    #[serde(rename = "code")]
+    _code: Option<IgnoredAny>,
+    #[serde(rename = "severity")]
+    _severity: IgnoredAny,
+}
+
+#[derive(Deserialize)]
+struct RunReportSectionEvidenceFields {
+    #[serde(rename = "rows")]
+    _rows: Vec<RunReportRowEvidenceFields>,
+}
+
+#[derive(Deserialize)]
+struct RunReportRowEvidenceFields {
+    #[serde(rename = "status")]
+    _status: IgnoredAny,
+}
+
 fn read_run_json_status(path: &Path) -> (Option<Value>, RunArtifactStatus) {
     let payload = match bounded_regular_read(&path.join("run.json"), MAX_ARTIFACT_BYTES) {
         Ok(payload) => payload,
@@ -449,7 +501,13 @@ fn read_run_json_status(path: &Path) -> (Option<Value>, RunArtifactStatus) {
         .get("schema_version")
         .is_some_and(|v| v.as_u64() != Some(1))
     {
-        return (None, RunArtifactStatus::Unsupported);
+        // Unsupported formats do not have to match current task shapes.
+        let status = if serde_json::from_slice::<RunArtifactSchemaField>(&payload).is_ok() {
+            RunArtifactStatus::Unsupported
+        } else {
+            RunArtifactStatus::Malformed
+        };
+        return (None, status);
     }
     let valid = value
         .get("tasks")
@@ -467,7 +525,7 @@ fn read_run_json_status(path: &Path) -> (Option<Value>, RunArtifactStatus) {
                         .is_none_or(Value::is_boolean)
             })
         });
-    if !valid {
+    if !valid || serde_json::from_slice::<RunArtifactEvidenceFields>(&payload).is_err() {
         return (None, RunArtifactStatus::Malformed);
     }
     (Some(value), RunArtifactStatus::Loaded)
