@@ -26,6 +26,28 @@ fn main() {
         Some("unknown") => println!(
             r#"{{"schema":"dev-tools-operation-result-v2","product":"uncertain-tool","operation":"update_apply","outcome":"completed","changed":null,"installed_version":null,"available_version":"4.0","exit_code":0}}"#
         ),
+        Some("failed") => {
+            use std::io::Write;
+
+            let invocations = std::env::args_os().nth(2).unwrap();
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(invocations)
+                .unwrap()
+                .write_all(b"invoked\n")
+                .unwrap();
+            println!(
+                r#"UPDATE_ALL_ITEM {{"subject":"Fixture widget","action":"update","outcome":"updated","before":"1.5","after":"2.0"}}"#
+            );
+            println!(
+                r#"UPDATE_ALL_ITEM {{"subject":"Fixture catalog","action":"inspect","outcome":"unchanged","before":"v3","after":"v3"}}"#
+            );
+            println!(
+                r#"UPDATE_ALL_RESULT {{"outcome":"failed","detail":"fixture recorded partial effects before failing","current":"1.5","latest":"2.0"}}"#
+            );
+            std::process::exit(42);
+        }
         _ => panic!("unknown fixture operation"),
     }
 }
