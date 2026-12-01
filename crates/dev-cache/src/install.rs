@@ -202,15 +202,17 @@ fn audit_entrypoint(
     path_state: &str,
 ) -> EntrypointAudit {
     let intercept = intercept_dir.join(command_name(command));
-    let owned = intercept.is_file() && owned_target(&intercept).unwrap_or(false);
-    let effective_executable = first_executable(path_entries, command);
-    let effective_is_intercept = effective_executable
-        .as_ref()
-        .is_some_and(|candidate| same_path_location(candidate, &intercept));
     let intercept_digest = intercept
         .is_file()
         .then(|| hash_file(&intercept).ok().map(|value| value.0))
         .flatten();
+    let owned = intercept_digest
+        .as_deref()
+        .is_some_and(|digest| owned_target_with_digest(&intercept, || Ok(digest)).unwrap_or(false));
+    let effective_executable = first_executable(path_entries, command);
+    let effective_is_intercept = effective_executable
+        .as_ref()
+        .is_some_and(|candidate| same_path_location(candidate, &intercept));
     let mut stale_intercepts = Vec::new();
     let mut real_executable = None;
     for candidate in executable_candidates(path_entries, command) {
@@ -616,15 +618,22 @@ fn owned_intercept_targets(intercept_dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn owned_target(target: &Path) -> Result<bool> {
+    owned_target_with_digest(target, || hash_file(target).map(|value| value.0))
+}
+
+fn owned_target_with_digest<D: AsRef<str>>(
+    target: &Path,
+    mut digest: impl FnMut() -> Result<D>,
+) -> Result<bool> {
     for marker in ownership_paths(target) {
         if !marker.is_file() {
             continue;
         }
         let record: OwnershipRecord = serde_json::from_slice(&fs::read(marker)?)?;
-        let (digest, _) = hash_file(target)?;
+        let digest = digest()?;
         if record.kind == intercept_kind(target)
             && record.target == target
-            && record.digest == digest
+            && record.digest == digest.as_ref()
         {
             return Ok(true);
         }
