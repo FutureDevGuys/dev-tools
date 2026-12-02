@@ -341,6 +341,7 @@ pub(crate) fn status(product: Product) -> Result<Status> {
 }
 
 pub(crate) fn check(product: Product) -> Result<Check> {
+    require_managed_release_runtime()?;
     #[cfg(target_os = "linux")]
     if product == Product::UpdateAll {
         let result = common_check()?;
@@ -378,6 +379,7 @@ fn check_after_runtime_gate(product: Product) -> Result<Check> {
 }
 
 pub(crate) fn update(product: Product) -> Result<Activation> {
+    require_managed_release_runtime()?;
     let paths = Paths::resolve(product)?;
     #[cfg(target_os = "linux")]
     if product == Product::UpdateAll {
@@ -541,6 +543,7 @@ pub(crate) fn install(product: Product) -> Result<Activation> {
 }
 
 pub(crate) fn update_if_installed(product: Product) -> Result<Activation> {
+    require_managed_release_runtime()?;
     let paths = Paths::resolve(product)?;
     match classify_install(product, &paths)? {
         InstallClassification::Absent => Ok(Activation {
@@ -564,6 +567,7 @@ pub(crate) fn update_if_installed(product: Product) -> Result<Activation> {
 }
 
 pub(crate) fn rollback(product: Product) -> Result<Activation> {
+    require_managed_release_runtime()?;
     #[cfg(target_os = "linux")]
     if product == Product::UpdateAll {
         return legacy_common_activation(&Paths::resolve(product)?, common_rollback()?);
@@ -573,6 +577,13 @@ pub(crate) fn rollback(product: Product) -> Result<Activation> {
         return rollback_with_runtime_policy(product, Some(&runtime));
     }
     rollback_with_runtime_policy(product, None)
+}
+
+fn require_managed_release_runtime() -> Result<()> {
+    if cfg!(windows) {
+        bail!("managed Dev Tools updates are unsupported on Windows");
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

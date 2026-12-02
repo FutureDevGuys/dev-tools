@@ -203,6 +203,17 @@ fn set_compare_requires_two_exact_owner_private_byte_identical_trees() {
 #[cfg(target_os = "linux")]
 #[test]
 fn set_build_constructs_one_exact_source_bound_release_without_python() {
+    assert_set_build(None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn set_build_signs_and_verifies_the_linux_and_windows_candidates_together() {
+    assert_set_build(Some(b"Windows release\n"));
+}
+
+#[cfg(target_os = "linux")]
+fn assert_set_build(windows_bytes: Option<&[u8]>) {
     let root = tempfile::tempdir().expect("root");
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let source = root.path().join("source");
@@ -263,17 +274,28 @@ fn set_build_constructs_one_exact_source_bound_release_without_python() {
 
     let artifact_fixture = root.path().join("artifact-fixture");
     fs::write(&artifact_fixture, b"native release\n").unwrap();
+    let mut artifacts = vec![manifest_artifact(
+        "update-all",
+        "1.2.3",
+        "linux-x86_64",
+        &artifact_fixture,
+    )];
+    let windows_candidate = root.path().join("update-all.exe");
+    if let Some(bytes) = windows_bytes {
+        fs::write(&windows_candidate, bytes).unwrap();
+        artifacts.push(manifest_artifact(
+            "update-all",
+            "1.2.3",
+            "windows-x86_64",
+            &windows_candidate,
+        ));
+    }
     let unsigned_manifest = build_unsigned_product_manifest(&ProductManifestSpec {
         product: "update-all".into(),
         generation: 7,
         version: "1.2.3".into(),
         source_commit: source_commit.clone(),
-        artifacts: vec![manifest_artifact(
-            "update-all",
-            "1.2.3",
-            "linux-x86_64",
-            &artifact_fixture,
-        )],
+        artifacts,
     })
     .unwrap();
     let signer_marker = root.path().join("signer-count");
@@ -290,25 +312,33 @@ fn set_build_constructs_one_exact_source_bound_release_without_python() {
     fs::set_permissions(&signer, fs::Permissions::from_mode(0o755)).unwrap();
     let output = root.path().join("release-set");
 
-    let result = Command::cargo_bin("release-admin")
-        .unwrap()
-        .args(["set", "build"])
-        .args(["--source-root", source.to_str().unwrap()])
-        .args(["--source-commit", &source_commit])
-        .args(["--git", "/usr/bin/git"])
-        .args(["--cargo", fake_cargo.to_str().unwrap()])
-        .args(["--cargo-home", cargo_home.to_str().unwrap()])
-        .args(["--target", "linux-x86_64"])
-        .args(["--product", "update-all"])
-        .args(["--manifest-generation", "update-all=7"])
-        .args(["--root-document", root_path.to_str().unwrap()])
-        .args(["--trusted-root-public-key", trusted_root.to_str().unwrap()])
-        .args(["--release-key-id", &release_id])
-        .args(["--signer", signer.to_str().unwrap()])
-        .args(["--signer-profile", "source-maintenance"])
-        .args(["--output", output.to_str().unwrap()])
-        .output()
-        .unwrap();
+    let build = |output: &std::path::Path| {
+        let mut command = Command::cargo_bin("release-admin").unwrap();
+        command
+            .args(["set", "build"])
+            .args(["--source-root", source.to_str().unwrap()])
+            .args(["--source-commit", &source_commit])
+            .args(["--git", "/usr/bin/git"])
+            .args(["--cargo", fake_cargo.to_str().unwrap()])
+            .args(["--cargo-home", cargo_home.to_str().unwrap()])
+            .args(["--target", "linux-x86_64"])
+            .args(["--product", "update-all"])
+            .args(["--manifest-generation", "update-all=7"])
+            .args(["--root-document", root_path.to_str().unwrap()])
+            .args(["--trusted-root-public-key", trusted_root.to_str().unwrap()])
+            .args(["--release-key-id", &release_id])
+            .args(["--signer", signer.to_str().unwrap()])
+            .args(["--signer-profile", "source-maintenance"])
+            .args(["--output", output.to_str().unwrap()]);
+        if windows_bytes.is_some() {
+            command.args([
+                "--windows-artifact",
+                &format!("update-all={}", windows_candidate.display()),
+            ]);
+        }
+        command
+    };
+    let result = build(&output).output().unwrap();
     assert!(
         result.status.success(),
         "set build failed: {}",
@@ -318,13 +348,55 @@ fn set_build_constructs_one_exact_source_bound_release_without_python() {
     let summary: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(summary["schema"], "release-admin-set-build-v1");
     assert_eq!(summary["source_commit"], source_commit);
-    assert_eq!(summary["controlled_build"], true);
+    assert_eq!(summary["controlled_build"], windows_bytes.is_none());
     assert!(summary.get("reproducible_input").is_none());
     assert_eq!(summary["products"].as_array().unwrap().len(), 1);
     assert_eq!(fs::read(&signer_marker).unwrap(), b"x");
 
     let product = output.join("releases/update-all");
     let artifact = product.join("update-all-1.2.3-linux-x86_64");
+    let windows_name = "update-all-1.2.3-windows-x86_64.exe";
+    if let Some(bytes) = windows_bytes {
+        assert_eq!(
+            summary["products"][0]["windows_artifact"]["artifact"],
+            windows_name
+        );
+        let windows_output = product.join(windows_name);
+        assert_eq!(fs::read(&windows_output).unwrap(), bytes);
+        let mut verify = Command::cargo_bin("release-admin").unwrap();
+        verify
+            .args([
+                "set",
+                "verify",
+                "--product",
+                "update-all",
+                "--source-commit",
+                &source_commit,
+            ])
+            .arg("--root-document")
+            .arg(product.join("dev-tools-root.json"))
+            .arg("--manifest")
+            .arg(product.join("update-all-stable.json"))
+            .arg("--trusted-root-public-key")
+            .arg(&trusted_root)
+            .args([
+                "--artifact",
+                &format!("linux-x86_64={}", artifact.display()),
+            ])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "do not exactly match the signed target set",
+            ));
+        verify
+            .args([
+                "--artifact",
+                &format!("windows-x86_64={}", windows_output.display()),
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("\"targets\":2"));
+    }
     let verified = verify_release_bytes(
         &ReleaseBundle {
             root: fs::read(product.join("dev-tools-root.json")).unwrap(),
@@ -355,32 +427,16 @@ fn set_build_constructs_one_exact_source_bound_release_without_python() {
     assert!(git_output(&source, &["status", "--porcelain"]).is_empty());
 
     let second_output = root.path().join("release-set-second");
-    Command::cargo_bin("release-admin")
-        .unwrap()
-        .args(["set", "build"])
-        .args(["--source-root", source.to_str().unwrap()])
-        .args(["--source-commit", &source_commit])
-        .args(["--git", "/usr/bin/git"])
-        .args(["--cargo", fake_cargo.to_str().unwrap()])
-        .args(["--cargo-home", cargo_home.to_str().unwrap()])
-        .args(["--target", "linux-x86_64"])
-        .args(["--product", "update-all"])
-        .args(["--manifest-generation", "update-all=7"])
-        .args(["--root-document", root_path.to_str().unwrap()])
-        .args(["--trusted-root-public-key", trusted_root.to_str().unwrap()])
-        .args(["--release-key-id", &release_id])
-        .args(["--signer", signer.to_str().unwrap()])
-        .args(["--signer-profile", "source-maintenance"])
-        .args(["--output", second_output.to_str().unwrap()])
-        .assert()
-        .success()
-        .stderr("");
+    build(&second_output).assert().success().stderr("");
     assert_eq!(fs::read(&signer_marker).unwrap(), b"xx");
     for name in [
         "dev-tools-root.json",
         "update-all-stable.json",
         "update-all-1.2.3-linux-x86_64",
-    ] {
+    ]
+    .into_iter()
+    .chain(windows_bytes.map(|_| windows_name))
+    {
         assert_eq!(
             fs::read(output.join("releases/update-all").join(name)).unwrap(),
             fs::read(second_output.join("releases/update-all").join(name)).unwrap(),
@@ -908,7 +964,7 @@ fn manifest_build_rejects_an_unaccepted_target_before_invoking_the_signer() {
         .args(["--generation", "14"])
         .args([
             "--artifact",
-            &format!("windows-x86_64={}", artifact.display()),
+            &format!("windows-aarch64={}", artifact.display()),
         ])
         .arg("--root-document")
         .arg(root.path().join("unused-root.json"))
@@ -923,7 +979,7 @@ fn manifest_build_rejects_an_unaccepted_target_before_invoking_the_signer() {
         .failure()
         .stdout("")
         .stderr(predicate::str::contains(
-            "sync-configs release target is not accepted: windows-x86_64",
+            "sync-configs release target is not accepted: windows-aarch64",
         ));
 
     assert!(

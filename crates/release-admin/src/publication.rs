@@ -1,7 +1,7 @@
 #[cfg(target_os = "linux")]
 use super::{
-    read_bounded_file, require_accepted_target, valid_lower_hex, ARTIFACT_LIMIT,
-    BUILD_OUTPUT_LIMIT, METADATA_LIMIT,
+    public_artifact_name, read_bounded_file, require_accepted_target, valid_lower_hex,
+    ARTIFACT_LIMIT, BUILD_OUTPUT_LIMIT, METADATA_LIMIT, WINDOWS_X86_64,
 };
 #[cfg(target_os = "linux")]
 use anyhow::Context;
@@ -373,7 +373,7 @@ fn load_product_release(
         &hint.signed.version,
         &hint.signed.schema,
     )?;
-    if hint.signed.product != product || hint.signed.artifacts.len() != 1 {
+    if hint.signed.product != product {
         bail!("product manifest has an unsupported publication contract");
     }
     let target = hint
@@ -382,7 +382,6 @@ fn load_product_release(
         .keys()
         .next()
         .context("product manifest has no target")?;
-    require_accepted_target(product, target)?;
     let verified = verify_release_set_metadata(
         &ReleaseMetadata {
             root: root.clone(),
@@ -402,50 +401,69 @@ fn load_product_release(
         },
     )
     .context("authenticate product release")?;
-    if verified.len() != 1 {
-        bail!("product manifest must contain exactly one target artifact");
-    }
-    let verified = &verified[0];
-    if verified.source_commit.as_deref() != Some(source_commit) {
+    let first = verified.first().context("product manifest has no target")?;
+    if first.source_commit.as_deref() != Some(source_commit) {
         bail!("product manifest source commit does not match publication source");
     }
-    let executable_suffix = if verified.target.starts_with("windows-") {
-        ".exe"
-    } else {
-        ""
-    };
-    let artifact_path = directory.join(format!(
-        "{}-{}-{}{}",
-        verified.product, verified.version, verified.target, executable_suffix
-    ));
-    let artifact =
-        read_bounded_file(&artifact_path, ARTIFACT_LIMIT).context("read release artifact")?;
-    verify_artifact_bytes(verified, &artifact).context("authenticate release artifact")?;
-    let artifact_name = artifact_path
-        .file_name()
-        .and_then(OsStr::to_str)
-        .context("release artifact name is invalid")?;
-    let (release_url, published_artifact_name) = verified
+    let version = first.version.to_string();
+    if verified
+        .iter()
+        .any(|release| release.target == WINDOWS_X86_64)
+        && !verified
+            .iter()
+            .any(|release| release.target == "linux-x86_64")
+    {
+        bail!("a Windows release must also include its Linux x86-64 artifact");
+    }
+    let (release_url, _) = first
         .artifact_url
         .rsplit_once('/')
         .context("release artifact URL is invalid")?;
-    if published_artifact_name != artifact_name {
-        bail!("release artifact URL does not match its authenticated file name");
+    let mut assets = Vec::with_capacity(verified.len() + 2);
+    for release in &verified {
+        require_accepted_target(product, &release.target)?;
+        let name = public_artifact_name(product, &version, &release.target);
+        let path = directory.join(&name);
+        let artifact = read_bounded_file(&path, ARTIFACT_LIMIT).context("read release artifact")?;
+        verify_artifact_bytes(release, &artifact).context("authenticate release artifact")?;
+        assets.push(Asset {
+            path,
+            url: release.artifact_url.clone(),
+            length: release.artifact_length,
+            sha256: release.artifact_sha256.to_ascii_lowercase(),
+        });
     }
-    let expected = BTreeSet::from([
-        root_path
-            .file_name()
-            .context("root document has no file name")?
-            .to_os_string(),
-        manifest_path
-            .file_name()
-            .context("manifest has no file name")?
-            .to_os_string(),
-        artifact_path
-            .file_name()
-            .context("artifact has no file name")?
-            .to_os_string(),
-    ]);
+    assets.extend(
+        [
+            (
+                manifest_path,
+                format!("{release_url}/{product}-stable.json"),
+                manifest,
+            ),
+            (
+                root_path,
+                format!("{release_url}/dev-tools-root.json"),
+                root,
+            ),
+        ]
+        .into_iter()
+        .map(|(path, url, bytes)| Asset {
+            path,
+            url,
+            length: bytes.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+        }),
+    );
+    let expected = assets
+        .iter()
+        .map(|asset| {
+            asset
+                .path
+                .file_name()
+                .map(OsStr::to_os_string)
+                .context("release asset has no file name")
+        })
+        .collect::<Result<BTreeSet<_>>>()?;
     let actual = fs::read_dir(directory)
         .context("read product release directory")?
         .map(|entry| entry.map(|entry| entry.file_name()))
@@ -453,28 +471,6 @@ fn load_product_release(
     if actual != expected {
         bail!("release product directory contains unexpected files");
     }
-    let assets = [
-        (artifact_path, verified.artifact_url.clone(), artifact),
-        (
-            manifest_path,
-            format!("{release_url}/{product}-stable.json"),
-            manifest,
-        ),
-        (
-            root_path,
-            format!("{release_url}/dev-tools-root.json"),
-            root,
-        ),
-    ]
-    .into_iter()
-    .map(|(path, url, bytes)| Asset {
-        path,
-        url,
-        length: bytes.len() as u64,
-        sha256: format!("{:x}", Sha256::digest(bytes)),
-    })
-    .collect();
-    let version = verified.version.to_string();
     Ok(ProductRelease {
         product: product.to_owned(),
         tag: format!("{product}/v{version}"),
@@ -1257,7 +1253,12 @@ mod tests {
 
     #[test]
     fn authenticated_release_publication_is_idempotent_and_anonymously_verified() {
-        let fixture = fixture("update-all", "linux-x86_64", "dev-tools-product-v2");
+        let fixture = fixture_targets(
+            "update-all",
+            &["linux-x86_64", "windows-x86_64"],
+            "dev-tools-product-v2",
+            "1.2.3",
+        );
         let releases =
             load_release_set(&fixture.release_root, &fixture.trusted_root, SOURCE).unwrap();
         let mut commands = FakeCommands::default();
@@ -1283,7 +1284,35 @@ mod tests {
             &signing_key,
         )
         .unwrap());
-        assert!(commands.calls.iter().any(|(command, _)| command == "https"));
+        assert_eq!(
+            commands.releases["update-all/v1.2.3"]
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "dev-tools-root.json",
+                "update-all-1.2.3-linux-x86_64",
+                "update-all-1.2.3-windows-x86_64.exe",
+                "update-all-stable.json",
+            ]
+        );
+        for asset in [
+            "dev-tools-root.json",
+            "update-all-1.2.3-linux-x86_64",
+            "update-all-1.2.3-windows-x86_64.exe",
+            "update-all-stable.json",
+        ] {
+            assert_eq!(
+                commands
+                    .calls
+                    .iter()
+                    .filter(|(command, args)| {
+                        command == "https" && args[0].ends_with(&format!("/{asset}"))
+                    })
+                    .count(),
+                2
+            );
+        }
         assert!(!commands.calls.iter().any(|(command, arguments)| {
             command == "gh" && arguments.get(1).map(String::as_str) == Some("download")
         }));
@@ -1452,18 +1481,15 @@ mod tests {
 
     #[test]
     fn tampered_artifact_is_rejected_before_provider_access() {
-        let fixture = fixture("update-all", "linux-x86_64", "dev-tools-product-v2");
-        let artifact = fs::read_dir(fixture.release_root.join("update-all"))
-            .unwrap()
-            .map(Result::unwrap)
-            .find(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .ends_with("linux-x86_64")
-            })
-            .unwrap()
-            .path();
+        let fixture = fixture_targets(
+            "sync-configs",
+            &["linux-x86_64", "windows-x86_64"],
+            "dev-tools-product-v2",
+            "1.2.3",
+        );
+        let artifact = fixture
+            .release_root
+            .join("sync-configs/sync-configs-1.2.3-windows-x86_64.exe");
         fs::write(artifact, b"tampered").unwrap();
         assert!(
             load_release_set(&fixture.release_root, &fixture.trusted_root, SOURCE,)
@@ -1483,13 +1509,28 @@ mod tests {
                 .contains("unsupported publication contract")
         );
 
-        let unsupported = fixture("sync-configs", "windows-x86_64", "dev-tools-product-v2");
+        let unsupported = fixture_targets(
+            "dev-cache",
+            &["linux-x86_64", "windows-x86_64"],
+            "dev-tools-product-v2",
+            "1.2.3",
+        );
         assert!(
             load_release_set(&unsupported.release_root, &unsupported.trusted_root, SOURCE,)
                 .unwrap_err()
                 .to_string()
                 .contains("release target is not accepted")
         );
+
+        let missing_linux = fixture("sync-configs", "windows-x86_64", "dev-tools-product-v2");
+        assert!(load_release_set(
+            &missing_linux.release_root,
+            &missing_linux.trusted_root,
+            SOURCE
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("must also include its Linux x86-64 artifact"));
     }
 
     fn fixture(product: &str, target: &str, schema: &str) -> Fixture {
@@ -1509,19 +1550,28 @@ mod tests {
     }
 
     fn fixture_version(product: &str, target: &str, schema: &str, version: &str) -> Fixture {
+        fixture_targets(product, &[target], schema, version)
+    }
+
+    fn fixture_targets(product: &str, targets: &[&str], schema: &str, version: &str) -> Fixture {
         let directory = tempfile::tempdir().unwrap();
         let release_root = directory.path().join("releases");
         let product_root = release_root.join(product);
         fs::create_dir_all(&product_root).unwrap();
-        let suffix = if target.starts_with("windows-") {
-            ".exe"
-        } else {
-            ""
-        };
-        let artifact_name = format!("{product}-{version}-{target}{suffix}");
-        let artifact_path = product_root.join(&artifact_name);
-        let artifact = format!("{product} fixture\n").into_bytes();
-        fs::write(&artifact_path, &artifact).unwrap();
+        let artifacts: Vec<_> = targets.iter().map(|target| {
+            let suffix = if target.starts_with("windows-") { ".exe" } else { "" };
+            let artifact_name = format!("{product}-{version}-{target}{suffix}");
+            let artifact = format!("{product} {target} fixture\n").into_bytes();
+            fs::write(product_root.join(&artifact_name), &artifact).unwrap();
+            ManifestArtifact {
+                target: (*target).into(),
+                url: format!(
+                    "https://github.com/FutureDevGuys/dev-tools/releases/download/{product}%2Fv{version}/{artifact_name}"
+                ),
+                length: artifact.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(&artifact)),
+            }
+        }).collect();
         let root_key = SigningKey::from_bytes(&[3; 32]);
         let release_key = SigningKey::from_bytes(&[7; 32]);
         let release_public = hex(&release_key.verifying_key().to_bytes());
@@ -1542,24 +1592,18 @@ mod tests {
         )
         .unwrap();
         fs::write(product_root.join("dev-tools-root.json"), root).unwrap();
-        let artifact_url = format!(
-            "https://github.com/FutureDevGuys/dev-tools/releases/download/{product}%2Fv{version}/{artifact_name}"
-        );
         let unsigned_manifest = if schema == "dev-tools-product-v2" {
             build_unsigned_product_manifest(&ProductManifestSpec {
                 product: product.into(),
                 generation: 1,
                 version: version.into(),
                 source_commit: SOURCE.into(),
-                artifacts: vec![ManifestArtifact {
-                    target: target.into(),
-                    url: artifact_url,
-                    length: artifact.len() as u64,
-                    sha256: format!("{:x}", Sha256::digest(&artifact)),
-                }],
+                artifacts,
             })
             .unwrap()
         } else {
+            assert_eq!(artifacts.len(), 1);
+            let artifact = &artifacts[0];
             let mut legacy = json!({
                 "schema": schema,
                 "product": product,
@@ -1567,10 +1611,10 @@ mod tests {
                 "version": version,
                 "engine_protocol": 1,
                 "artifacts": {
-                    target: {
-                        "url": artifact_url,
-                        "length": artifact.len(),
-                        "sha256": format!("{:x}", Sha256::digest(&artifact)),
+                    &artifact.target: {
+                        "url": artifact.url,
+                        "length": artifact.length,
+                        "sha256": artifact.sha256,
                     }
                 }
             });

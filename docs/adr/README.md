@@ -11,6 +11,7 @@ SyncConfigs also maintains product-local records, including [durable overlay pub
 
 | ADR | Decision | Status | Verification |
 | --- | --- | --- | --- |
+| [0146](0146-windows-release-candidates.md) | Windows MSVC candidates for Update All and SyncConfigs in the signed multi-target release set | proposed | native acceptance pending |
 | [0145](0145-terminal-approval-of-administrator-grants.md) | Dev Auth approves a new administrator grant request in the requester's own terminal agent, ends a request with no terminal with the retryable `approval_required`, and allows the session or desktop agent only for `--approval-agent session`, refuses a coordinator of another release; workload launches, maintenance and credential flows keep their agents | proposed | hermetic source tests passed; native acceptance pending |
 | [0144](0144-dev-auth-coordinator-lifecycle-edges.md) | Dev Auth keeps grants across a PolicyKit restart, restarts the coordinator after any unordered exit, starts it under the previous unit, exempts its cgroup from systemd-oomd and tells refused work to rerun during a drain | proposed | hermetic source tests passed; native acceptance pending |
 | [0143](0143-uv-completion-global-options.md) | UV completion passthrough after recognized global options | proposed | Linux completion acceptance passed; three unrelated environment-dependent tests blocked |

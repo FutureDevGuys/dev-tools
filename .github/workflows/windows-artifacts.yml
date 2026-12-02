@@ -1,0 +1,116 @@
+name: Windows artifact candidates
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  RUST_VERSION: '1.100.1'
+  BUILD_TARGET: x86_64-pc-windows-msvc
+
+jobs:
+  windows-artifacts:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build the locked release binaries
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Write-Host "Runner image: $env:ImageOS $env:ImageVersion"
+          rustup toolchain install $env:RUST_VERSION --profile minimal --target $env:BUILD_TARGET
+          $env:DEV_TOOLS_GIT_COMMIT = $env:GITHUB_SHA
+          $env:DEV_TOOLS_GIT_DIRTY = '0'
+          $env:SOURCE_DATE_EPOCH = git -c filter.git-crypt.smudge=cat -c filter.git-crypt.clean=cat -c filter.git-crypt.required=false show -s --format=%ct HEAD
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+          $env:CARGO_ENCODED_RUSTFLAGS = @(
+            "--remap-path-prefix=$env:GITHUB_WORKSPACE=/dev-tools/source",
+            "--remap-path-prefix=$cargoHome=/dev-tools/cargo-home",
+            '-Ctarget-feature=+crt-static',
+            '-Clink-arg=/Brepro'
+          ) -join [char]31
+          cargo "+$env:RUST_VERSION" build --locked --release --target $env:BUILD_TARGET --package update-all --package sync-configs --bins
+      - name: Verify and package the Windows executables
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $packages = cargo "+$env:RUST_VERSION" metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $mt = Get-ChildItem $sdk -Filter mt.exe -File -Recurse |
+            Where-Object { $_.Directory.Name -eq 'x64' } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$mt) { throw 'Windows SDK manifest tool was not found' }
+          $candidateDir = New-Item -ItemType Directory -Path (Join-Path $PWD 'target/windows-candidates')
+          $smokeDir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'windows-product-smoke')
+          foreach ($name in @('update-all', 'sync-configs')) {
+            $version = ($packages.packages | Where-Object name -eq $name).version
+            $binary = Join-Path $candidateDir.FullName "$name-$version-windows-x86_64.exe"
+            Copy-Item "target/$env:BUILD_TARGET/release/$name.exe" $binary
+            if ((& $binary --version) -cne "$name $version") {
+              throw "Unexpected version output for $name"
+            }
+            $identity = & $binary build-info --json | ConvertFrom-Json
+            if ($identity.product -cne $name -or $identity.version -cne $version -or
+                $identity.target -cne $env:BUILD_TARGET -or $identity.source_commit -cne $env:GITHUB_SHA -or
+                $identity.source_state -cne 'clean' -or $identity.profile -cne 'release') {
+              throw "Unexpected build identity for $name"
+            }
+            $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($binary)
+            if ($info.ProductName -cne $name -or $info.OriginalFilename -cne "$name.exe" -or
+                $info.FileVersion -cne $version -or $info.ProductVersion -cne $version) {
+              throw "Unexpected VERSIONINFO resource for $name"
+            }
+            $manifestPath = Join-Path $smokeDir.FullName "$name.manifest"
+            & $mt.FullName -nologo "-inputresource:$binary;#1" "-out:$manifestPath"
+            [xml]$manifest = Get-Content $manifestPath -Raw
+            $execution = $manifest.SelectSingleNode("//*[local-name()='requestedExecutionLevel']")
+            if ($manifest.assembly.assemblyIdentity.name -cne $name -or
+                $manifest.assembly.assemblyIdentity.version -cne "$version.0" -or
+                $execution.level -cne 'asInvoker' -or $execution.uiAccess -cne 'false') {
+              throw "Unexpected application manifest for $name"
+            }
+            if ($name -eq 'update-all') {
+              $config = Join-Path $smokeDir.FullName 'update-all.toml'
+              & $binary config init --path $config
+              & $binary config validate --strict --path $config
+              $PSNativeCommandUseErrorActionPreference = $false
+              try {
+                $result = & $binary update apply --offline --json | ConvertFrom-Json
+                if ($LASTEXITCODE -ne 3 -or $result.outcome -cne 'unsupported' -or $result.changed -ne $false) {
+                  throw 'Update All did not report Windows managed updates as unsupported'
+                }
+                $legacy = & $binary self check 2>&1
+                if ($LASTEXITCODE -eq 0 -or ($legacy -join "`n") -notmatch 'managed Dev Tools updates are unsupported on Windows') {
+                  throw 'Update All did not reject the legacy Windows release check'
+                }
+              } finally {
+                $PSNativeCommandUseErrorActionPreference = $true
+              }
+            } else {
+              $source = Join-Path $smokeDir.FullName 'source.json'
+              $target = Join-Path $smokeDir.FullName 'target.json'
+              Set-Content -LiteralPath $source -Value '{"updated": 2}'
+              Set-Content -LiteralPath $target -Value '{"updated": 1, "preserved": true}'
+              & $binary json-overlay $source $target
+              $updated = Get-Content -LiteralPath $target -Raw | ConvertFrom-Json
+              if ($updated.updated -ne 2 -or $updated.preserved -ne $true) {
+                throw 'SyncConfigs did not converge the overlay'
+              }
+            }
+            Get-FileHash -LiteralPath $binary -Algorithm SHA256 | Format-List
+          }
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: windows-x86_64-${{ github.sha }}
+          path: target/windows-candidates/*.exe
+          if-no-files-found: error

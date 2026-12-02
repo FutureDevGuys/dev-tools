@@ -6,7 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "../windows_resources.rs"]
+mod windows_resources;
+
 fn main() {
+    windows_resources::embed();
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into()));
     let workspace_root = workspace_root(&manifest_dir).unwrap_or_else(|| manifest_dir.clone());
 

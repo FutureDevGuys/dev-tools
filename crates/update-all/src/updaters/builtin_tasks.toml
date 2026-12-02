@@ -12,7 +12,7 @@ executor = "npm"
 [[tasks]]
 id = "dev-tools-update-all"
 label = "Update All"
-os = ["linux", "macos", "windows"]
+os = ["linux", "macos"]
 detect_any = ["update-all"]
 depends_on = []
 enabled_by_default = true
@@ -32,7 +32,7 @@ shell = false
 [[tasks]]
 id = "dev-tools-dev-cache"
 label = "Dev Cache"
-os = ["linux", "macos", "windows"]
+os = ["linux", "macos"]
 detect_any = ["update-all"]
 depends_on = []
 after = ["dev-tools-update-all"]
@@ -53,7 +53,7 @@ shell = false
 [[tasks]]
 id = "dev-tools-sync-configs"
 label = "Sync Configs"
-os = ["linux", "macos", "windows"]
+os = ["linux", "macos"]
 detect_any = ["update-all"]
 depends_on = []
 after = ["dev-tools-dev-cache"]
@@ -74,7 +74,7 @@ shell = false
 [[tasks]]
 id = "dev-tools-skills-sync"
 label = "Skills Sync"
-os = ["linux", "macos", "windows"]
+os = ["linux", "macos"]
 detect_any = ["update-all"]
 depends_on = []
 after = ["dev-tools-sync-configs"]

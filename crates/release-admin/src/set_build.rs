@@ -1,9 +1,9 @@
 use super::{
     construct_product_manifest, fixed_build_path, inspect_clean_checkout, one_utf8_line,
-    read_bounded_file, require_accepted_target, require_canonical_directory, require_success,
-    run_git, sync_directory, valid_lower_hex, valid_public_id, write_new_private_file,
-    write_new_private_file_with_limit, ManifestBuildArgs, ARTIFACT_LIMIT, BUILD_OUTPUT_LIMIT,
-    METADATA_LIMIT,
+    public_artifact_name, read_bounded_file, require_accepted_target, require_canonical_directory,
+    require_success, run_git, sync_directory, valid_lower_hex, valid_public_id,
+    write_new_private_file, write_new_private_file_with_limit, ManifestBuildArgs, ARTIFACT_LIMIT,
+    BUILD_OUTPUT_LIMIT, METADATA_LIMIT, WINDOWS_X86_64,
 };
 use anyhow::{bail, Context, Result};
 use clap::Args;
@@ -48,6 +48,9 @@ pub(crate) struct SetBuildArgs {
     target: String,
     #[arg(long = "product")]
     products: Vec<String>,
+    /// Include an independently built Windows MSVC candidate for a selected product.
+    #[arg(long = "windows-artifact", value_name = "PRODUCT=/ABSOLUTE/PATH")]
+    windows_artifacts: Vec<String>,
     #[arg(long = "manifest-generation", required = true)]
     manifest_generations: Vec<String>,
     #[arg(long)]
@@ -71,6 +74,7 @@ pub(crate) fn build_release_set(arguments: SetBuildArgs) -> Result<()> {
         require_accepted_target(product, &arguments.target)?;
     }
     require_native_target(&arguments.target)?;
+    let windows_artifacts = windows_artifacts(&arguments.windows_artifacts, &products)?;
     let generations = parse_manifest_generations(&arguments.manifest_generations, &products)?;
     let source_root = require_canonical_directory(&arguments.source_root, false)
         .context("validate source checkout")?;
@@ -163,6 +167,29 @@ pub(crate) fn build_release_set(arguments: SetBuildArgs) -> Result<()> {
         let artifact_output = product_dir.join(&artifact_name);
         write_new_private_file_with_limit(&artifact_output, &artifact_bytes, ARTIFACT_LIMIT)?;
         set_executable_file(&artifact_output)?;
+        let mut summary = json!({
+            "product": product,
+            "version": version,
+            "generation": generations.get(*product),
+            "artifact": artifact_name,
+            "length": artifact_bytes.len(),
+            "sha256": format!("{:x}", Sha256::digest(&artifact_bytes)),
+        });
+        drop(artifact_bytes);
+        let mut artifact_paths = BTreeMap::from([(arguments.target.as_str(), artifact_output)]);
+        if let Some(path) = windows_artifacts.get(product) {
+            let bytes = read_bounded_file(path, ARTIFACT_LIMIT)
+                .context("read independently built Windows candidate")?;
+            let name = public_artifact_name(product, version, WINDOWS_X86_64);
+            let output = product_dir.join(&name);
+            write_new_private_file_with_limit(&output, &bytes, ARTIFACT_LIMIT)?;
+            artifact_paths.insert(WINDOWS_X86_64, output);
+            summary["windows_artifact"] = json!({
+                "artifact": name,
+                "length": bytes.len(),
+                "sha256": format!("{:x}", Sha256::digest(&bytes)),
+            });
+        }
         let product_root = product_dir.join("dev-tools-root.json");
         write_new_private_file(&product_root, &root_document)?;
         let manifest_output = product_dir.join(format!("{product}-stable.json"));
@@ -173,11 +200,10 @@ pub(crate) fn build_release_set(arguments: SetBuildArgs) -> Result<()> {
             generation: *generations
                 .get(*product)
                 .context("manifest generation is absent")?,
-            artifacts: vec![format!(
-                "{}={}",
-                arguments.target,
-                artifact_output.display()
-            )],
+            artifacts: artifact_paths
+                .iter()
+                .map(|(target, path)| format!("{target}={}", path.display()))
+                .collect(),
             root_document: staged_root.clone(),
             trusted_root_public_key: staged_trusted_root.clone(),
             release_key_id: arguments.release_key_id.clone(),
@@ -194,16 +220,9 @@ pub(crate) fn build_release_set(arguments: SetBuildArgs) -> Result<()> {
             trusted_root_text,
             &root_document,
             &manifest,
-            &artifact_bytes,
+            &artifact_paths,
         )?;
-        summaries.push(json!({
-            "product": product,
-            "version": version,
-            "generation": generations.get(*product),
-            "artifact": artifact_name,
-            "length": artifact_bytes.len(),
-            "sha256": format!("{:x}", Sha256::digest(&artifact_bytes)),
-        }));
+        summaries.push(summary);
     }
 
     fs::remove_file(&staged_root).context("remove private staged root copy")?;
@@ -217,12 +236,33 @@ pub(crate) fn build_release_set(arguments: SetBuildArgs) -> Result<()> {
         "target": arguments.target,
         "products": summaries,
         "output": arguments.output,
-        "controlled_build": true,
+        "controlled_build": windows_artifacts.is_empty(),
     });
     serde_json::to_writer(std::io::stdout().lock(), &result)
         .context("write release-set build result")?;
     println!();
     Ok(())
+}
+
+fn windows_artifacts<'a>(
+    values: &'a [String],
+    products: &[&str],
+) -> Result<BTreeMap<&'a str, PathBuf>> {
+    let mut artifacts = BTreeMap::new();
+    for value in values {
+        let (product, path) = value
+            .split_once('=')
+            .context("Windows candidate must use PRODUCT=/ABSOLUTE/PATH")?;
+        require_accepted_target(product, WINDOWS_X86_64)?;
+        let path = PathBuf::from(path);
+        if !products.contains(&product) || !path.is_absolute() {
+            bail!("Windows candidate requires a selected product and an absolute path");
+        }
+        if artifacts.insert(product, path).is_some() {
+            bail!("Windows candidate for this product is duplicated");
+        }
+    }
+    Ok(artifacts)
 }
 
 fn validate_public_inputs(arguments: &SetBuildArgs) -> Result<()> {
@@ -564,15 +604,6 @@ fn native_binary_name(product: &str, target: &str) -> String {
     }
 }
 
-fn public_artifact_name(product: &str, version: &str, target: &str) -> String {
-    let suffix = if target.starts_with("windows-") {
-        ".exe"
-    } else {
-        ""
-    };
-    format!("{product}-{version}-{target}{suffix}")
-}
-
 fn verify_constructed_product(
     product: &str,
     target: &str,
@@ -580,7 +611,7 @@ fn verify_constructed_product(
     trusted_root: &str,
     root: &[u8],
     manifest: &[u8],
-    artifact: &[u8],
+    artifacts: &BTreeMap<&str, PathBuf>,
 ) -> Result<()> {
     let releases = verify_release_set_metadata(
         &ReleaseMetadata {
@@ -601,15 +632,26 @@ fn verify_constructed_product(
         },
     )
     .context("verify constructed release metadata")?;
-    if releases.len() != 1 || releases[0].source_commit.as_deref() != Some(source_commit) {
-        bail!("constructed release metadata does not bind the exact source");
+    if releases.len() != artifacts.len() {
+        bail!("constructed release metadata does not bind the exact target set");
     }
-    super::manifest_policy::require_publishable(
-        product,
-        &releases[0].version.to_string(),
-        &releases[0].manifest_schema,
-    )?;
-    verify_artifact_bytes(&releases[0], artifact).context("verify constructed release artifact")
+    for release in releases {
+        if release.source_commit.as_deref() != Some(source_commit) {
+            bail!("constructed release metadata does not bind the exact source");
+        }
+        super::manifest_policy::require_publishable(
+            product,
+            &release.version.to_string(),
+            &release.manifest_schema,
+        )?;
+        let path = artifacts
+            .get(release.target.as_str())
+            .context("constructed release bound an unexpected target")?;
+        let bytes =
+            read_bounded_file(path, ARTIFACT_LIMIT).context("read staged release artifact")?;
+        verify_artifact_bytes(&release, &bytes).context("verify constructed release artifact")?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

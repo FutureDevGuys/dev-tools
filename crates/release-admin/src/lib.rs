@@ -1989,15 +1989,11 @@ fn manifest_artifacts(
         }
         let identity = ArtifactIdentity::from_file(&path, ARTIFACT_LIMIT)
             .context("inspect release artifact")?;
-        let executable_suffix = if target.starts_with("windows-") {
-            ".exe"
-        } else {
-            ""
-        };
+        let artifact_name = public_artifact_name(product, version, &target);
         let artifact = ManifestArtifact {
             target: target.clone(),
             url: format!(
-                "https://github.com/FutureDevGuys/dev-tools/releases/download/{product}%2Fv{version}/{product}-{version}-{target}{executable_suffix}"
+                "https://github.com/FutureDevGuys/dev-tools/releases/download/{product}%2Fv{version}/{artifact_name}"
             ),
             length: identity.length,
             sha256: identity.sha256,
@@ -2019,13 +2015,24 @@ fn parse_artifact_argument(value: &str) -> Result<(String, PathBuf)> {
     Ok((target.to_owned(), PathBuf::from(path)))
 }
 
+const WINDOWS_X86_64: &str = "windows-x86_64";
+
+fn public_artifact_name(product: &str, version: &str, target: &str) -> String {
+    let suffix = if target.starts_with("windows-") {
+        ".exe"
+    } else {
+        ""
+    };
+    format!("{product}-{version}-{target}{suffix}")
+}
+
 fn require_accepted_target(product: &str, target: &str) -> Result<()> {
     if !matches!(
         (product, target),
         (
             "update-all" | "dev-auth" | "dev-cache" | "sync-configs" | "skills-sync",
             "linux-x86_64"
-        )
+        ) | ("update-all" | "sync-configs", WINDOWS_X86_64)
     ) {
         bail!("{product} release target is not accepted: {target}");
     }
