@@ -83,6 +83,38 @@ jobs:
               $config = Join-Path $smokeDir.FullName 'update-all.toml'
               & $binary config init --path $config
               & $binary config validate --strict --path $config
+              $runDir = Join-Path $smokeDir.FullName 'runs'
+              $runDirToml = ConvertTo-Json -InputObject $runDir -Compress
+              $taskConfig = Join-Path $smokeDir.FullName 'candidate-config.toml'
+              Set-Content -LiteralPath $taskConfig -Value @(
+                '[logging]'
+                "run_dir = $runDirToml"
+                '[updaters]'
+                'catalogs = ["candidate-smoke.toml"]'
+              )
+              Set-Content -LiteralPath (Join-Path $smokeDir.FullName 'candidate-smoke.toml') -Value @(
+                '[tasks."local/candidate-smoke"]'
+                'label = "Candidate smoke task"'
+                'os = ["windows"]'
+                'detect_mode = "command_available"'
+                'command = "cmd"'
+                'args = ["/d", "/c", "echo candidate smoke completed"]'
+                'category = "maintenance"'
+                'policy_key = "tool_update"'
+              )
+              Push-Location $smokeDir.FullName
+              try {
+                & $binary --config $taskConfig --plain --only local/candidate-smoke
+              } finally {
+                Pop-Location
+              }
+              $journal = @(Get-ChildItem -LiteralPath $runDir -Recurse -File -Filter run.json)
+              if ($journal.Count -ne 1) { throw 'Expected one Update All run journal' }
+              $run = Get-Content -LiteralPath $journal[0].FullName -Raw | ConvertFrom-Json
+              if ($run.host_os -cne 'windows' -or ($run.selected_tasks -join ',') -cne 'local/candidate-smoke' -or
+                  $run.tasks.Count -ne 1 -or $run.tasks[0].status -cne 'completed') {
+                throw 'Update All did not complete the selected Windows smoke task'
+              }
               $PSNativeCommandUseErrorActionPreference = $false
               try {
                 $result = & $binary update apply --offline --json | ConvertFrom-Json

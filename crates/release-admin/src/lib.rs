@@ -2153,7 +2153,7 @@ fn read_bounded_file_with_origin(path: &Path, limit: u64, origin: InputOrigin) -
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     let mut file = options
         .open(path)
         .with_context(|| format!("open release input {}", path.display()))?;

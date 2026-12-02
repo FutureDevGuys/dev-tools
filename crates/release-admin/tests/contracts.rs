@@ -213,6 +213,106 @@ fn set_build_signs_and_verifies_the_linux_and_windows_candidates_together() {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn set_verify_checks_both_targets_and_rejects_a_windows_fifo() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("root.json");
+    let trust = directory.path().join("trusted-root");
+    let manifest = directory.path().join("sync-configs-stable.json");
+    let linux = directory.path().join("sync-configs-1.2.3-linux-x86_64");
+    let windows = directory
+        .path()
+        .join("sync-configs-1.2.3-windows-x86_64.exe");
+    fs::write(&linux, b"Linux candidate").unwrap();
+    fs::write(&windows, b"Windows candidate").unwrap();
+
+    let root_key = SigningKey::from_bytes(&[7; 32]);
+    let release_key = SigningKey::from_bytes(&[9; 32]);
+    let release_public = hex(&release_key.verifying_key().to_bytes());
+    let release_id = release_key_id(&release_public).unwrap();
+    fs::write(&trust, hex(&root_key.verifying_key().to_bytes())).unwrap();
+    fs::write(
+        &root,
+        signed(
+            json!({
+                "schema": "dev-tools-root-v1",
+                "generation": 1,
+                "release_keys": [{"key_id": release_id, "public_key": release_public, "revoked": false}],
+            }),
+            "root-test",
+            &root_key,
+        ),
+    )
+    .unwrap();
+    let source = "d".repeat(40);
+    let unsigned = build_unsigned_product_manifest(&ProductManifestSpec {
+        product: "sync-configs".into(),
+        generation: 1,
+        version: "1.2.3".into(),
+        source_commit: source.clone(),
+        artifacts: vec![
+            manifest_artifact("sync-configs", "1.2.3", "linux-x86_64", &linux),
+            manifest_artifact("sync-configs", "1.2.3", "windows-x86_64", &windows),
+        ],
+    })
+    .unwrap();
+    fs::write(
+        &manifest,
+        signed(
+            serde_json::from_slice(&unsigned).unwrap(),
+            &release_id,
+            &release_key,
+        ),
+    )
+    .unwrap();
+
+    let verify = || {
+        let mut command = Command::cargo_bin("release-admin").unwrap();
+        command
+            .timeout(std::time::Duration::from_secs(5))
+            .args([
+                "set",
+                "verify",
+                "--product",
+                "sync-configs",
+                "--source-commit",
+                &source,
+            ])
+            .arg("--root-document")
+            .arg(&root)
+            .arg("--manifest")
+            .arg(&manifest)
+            .arg("--trusted-root-public-key")
+            .arg(&trust)
+            .arg("--artifact")
+            .arg(format!("linux-x86_64={}", linux.display()));
+        command
+    };
+    verify().assert().failure().stderr(predicate::str::contains(
+        "do not exactly match the signed target set",
+    ));
+    let windows_arg = format!("windows-x86_64={}", windows.display());
+    verify()
+        .args(["--artifact", &windows_arg])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"targets\":2"));
+
+    fs::remove_file(&windows).unwrap();
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &windows,
+        rustix::fs::Mode::from_raw_mode(0o600),
+    )
+    .unwrap();
+    verify()
+        .args(["--artifact", &windows_arg])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unsafe filesystem authority"));
+}
+
+#[cfg(target_os = "linux")]
 fn assert_set_build(windows_bytes: Option<&[u8]>) {
     let root = tempfile::tempdir().expect("root");
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
