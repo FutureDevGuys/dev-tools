@@ -1,0 +1,97 @@
+# Temporary proof branch only. Do not merge this file into main.
+name: Preview selection (synthetic socket)
+
+on:
+  push:
+    branches:
+      - night-forge/proof-devcache-preview-selection
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    if: github.repository == 'FutureDevGuys/dev-tools' && github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      RUSTUP_DIST_SERVER: https://static.rust-lang.org
+    steps:
+      - name: Check out the exact proof commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Select and verify Rust and Cargo 1.100.1
+        run: |
+          set -euo pipefail
+          pin=1.100.1
+          has_exact_versions() {
+            local rust cargo
+            rust=$(rustup run "$1" rustc --version) || return 1
+            cargo=$(rustup run "$1" cargo --version) || return 1
+            [[ "$rust" == "rustc $pin "* && "$cargo" == "cargo $pin "* ]]
+          }
+          if has_exact_versions stable 2>/dev/null; then
+            selected=stable
+          else
+            selected=$pin
+            if ! has_exact_versions "$selected" 2>/dev/null; then
+              rustup toolchain install "$selected" --profile minimal --no-self-update
+            fi
+          fi
+          if ! has_exact_versions "$selected"; then
+            echo "Both rustc and cargo must be exactly $pin" >&2
+            exit 1
+          fi
+          rustup run "$selected" rustc --version --verbose
+          rustup run "$selected" cargo --version
+          printf 'RUSTUP_TOOLCHAIN=%s\nCARGO_TARGET_DIR=%s/preview-target\n' \
+            "$selected" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Build the locked experimental CLI
+        run: cargo build --locked -p dev-cache --features experimental-container-cache --bin dev-cache
+
+      - name: Run exactly four preview cases through the public CLI
+        run: |
+          set -euo pipefail
+          # Each test launches Cargo's own CLI against its disposable Unix listener.
+          unset DEV_CACHE_NATIVE_TEST_BINARY
+          cases=(
+            preview_is_observe_only_and_reports_exact_local_scope_and_abstentions
+            preview_separates_protected_and_missing_ids_and_blocks_the_whole_selection
+            preview_reports_missing_ids_without_blocking_or_counting_them
+            preview_omits_selection_without_ids_or_without_a_valid_observation
+          )
+          output="$RUNNER_TEMP/preview-test-results.txt"
+          cargo test --locked -p dev-cache --features experimental-container-cache \
+            --test native_cache_contracts -- --exact "${cases[@]}" \
+            --test-threads=1 --format pretty --color never | tee "$output"
+          # A missing or ignored filter must not turn into a green zero-test run.
+          for name in "${cases[@]}"; do
+            grep -Fxq "test $name ... ok" "$output"
+          done
+          grep -Eq '^test result: ok\. 4 passed; 0 failed; 0 ignored; 0 measured;' "$output"
+          printf '%s\n' 'Four public CLI preview tests passed using disposable Unix sockets.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check affected formatting and deny Clippy warnings
+        run: |
+          set -euo pipefail
+          components="$RUNNER_TEMP/preview-rust-components.txt"
+          rustup component list --toolchain "$RUSTUP_TOOLCHAIN" --installed > "$components"
+          for name in rustfmt clippy; do
+            if ! grep -q "^$name-" "$components"; then
+              rustup component add --toolchain "$RUSTUP_TOOLCHAIN" "$name"
+            fi
+          done
+          cargo fmt -p dev-cache -- --check
+          cargo clippy --locked -p dev-cache --no-default-features --bin dev-cache -- -D warnings
+          cargo clippy --locked -p dev-cache --features experimental-container-cache \
+            --bin dev-cache --test native_cache_contracts -- -D warnings
