@@ -435,6 +435,96 @@ fn preview_is_observe_only_and_reports_exact_local_scope_and_abstentions() {
     assert_eq!(records[0]["eligible"], true);
     assert!(result["after"].is_null());
     fixture.finish();
+
+    let selection = result.get("selection").expect("explicit cache ID preview");
+    assert_eq!(selection["eligible_cache_ids"], json!(["a1"]));
+    assert_eq!(selection["missing_cache_ids"], json!([]));
+    assert_eq!(selection["protected_cache_ids"], json!([]));
+    assert_eq!(selection["eligible_record_bytes_estimate"], 7);
+    assert_eq!(selection["reclaimable_record_bytes_estimate"], 7);
+    assert_eq!(selection["blocked"], false);
+}
+
+#[test]
+fn preview_separates_protected_and_missing_ids_and_blocks_the_whole_selection() {
+    let mut shared = record("protected2", "regular", 31);
+    shared["Shared"] = json!(true);
+    let fixture = Fixture::new(observe(json!([
+        record("z9", "source.local", 29),
+        shared,
+        record("unselected", "regular", 101),
+        record("protected1", "future.kind", 13),
+        record("a1", "regular", 7)
+    ])));
+    let ids = [
+        "z9",
+        "missing2",
+        "protected2",
+        "a1",
+        "protected1",
+        "missing1",
+    ];
+    let args: Vec<_> = ids.iter().map(|id| format!("--cache-id={id}")).collect();
+    let result = run(&fixture, &args, 0);
+    fixture.finish();
+    assert_eq!(result["outcome"], "preview");
+    assert_eq!(result["changed"], false);
+    assert_eq!(result["reclaimed_bytes"], 0);
+    assert_eq!(result["before"]["reclaimable_record_bytes_estimate"], 137);
+    let selection = result.get("selection").expect("explicit cache ID preview");
+    assert_eq!(selection["eligible_cache_ids"], json!(["a1", "z9"]));
+    assert_eq!(
+        selection["missing_cache_ids"],
+        json!(["missing1", "missing2"])
+    );
+    assert_eq!(
+        selection["protected_cache_ids"],
+        json!(["protected1", "protected2"])
+    );
+    assert_eq!(selection["eligible_record_bytes_estimate"], 36);
+    assert_eq!(
+        selection.get("reclaimable_record_bytes_estimate"),
+        Some(&Value::Null)
+    );
+    assert_eq!(selection["blocked"], true);
+}
+
+#[test]
+fn preview_reports_missing_ids_without_blocking_or_counting_them() {
+    for (ids, eligible, estimate) in [
+        (vec!["missing"], json!([]), 0),
+        (vec!["missing", "a1"], json!(["a1"]), 7),
+    ] {
+        let fixture = Fixture::new(observe(json!([
+            record("other", "regular", 29),
+            record("a1", "regular", 7)
+        ])));
+        let args: Vec<_> = ids.iter().map(|id| format!("--cache-id={id}")).collect();
+        let result = run(&fixture, &args, 0);
+        fixture.finish();
+        let selection = result.get("selection").expect("explicit cache ID preview");
+        assert_eq!(selection["eligible_cache_ids"], eligible);
+        assert_eq!(selection["missing_cache_ids"], json!(["missing"]));
+        assert_eq!(selection["protected_cache_ids"], json!([]));
+        assert_eq!(selection["eligible_record_bytes_estimate"], estimate);
+        assert_eq!(selection["reclaimable_record_bytes_estimate"], estimate);
+        assert_eq!(selection["blocked"], false);
+    }
+}
+
+#[test]
+fn preview_omits_selection_without_ids_or_without_a_valid_observation() {
+    let fixture = Fixture::new(observe(json!([record("a1", "regular", 7)])));
+    let result = run(&fixture, &[], 0);
+    fixture.finish();
+    assert_eq!(result["before"]["reclaimable_record_bytes_estimate"], 7);
+    assert!(result.get("selection").is_none());
+
+    let fixture = Fixture::new(observe(json!([{"ID": "a1"}])));
+    let result = run(&fixture, &["--cache-id=a1".into()], 1);
+    fixture.finish();
+    assert_unmutated(&result, "unsupported-native-response");
+    assert!(result.get("selection").is_none());
 }
 
 #[test]
