@@ -762,6 +762,90 @@ fn completion_status_reports_retained_snapshot_history_in_json_and_text() {
 }
 
 #[cfg(unix)]
+#[test]
+fn completion_status_uses_standard_xdg_data_defaults_without_writes() {
+    use std::path::Path;
+    use std::process::Output;
+
+    let home = TempDir::new().unwrap();
+    let home_path = home.path().canonicalize().unwrap();
+    let fallback = home_path.join(".local/share/update-all/completions");
+    let xdg_data = home_path.join("data");
+    let configured = home_path.join("environment-override");
+    let explicit = home_path.join("cli-override");
+
+    let run = |xdg: Option<&Path>, from_env: Option<&Path>, from_cli: Option<&Path>| {
+        let mut process = fixture_process(&home);
+        process
+            .env_clear()
+            .env("HOME", &home_path)
+            .env("PATH", home_path.join("no-providers"))
+            .current_dir(&home_path)
+            .args(["completions", "status", "--json"]);
+        if let Some(xdg) = xdg {
+            process.env("XDG_DATA_HOME", xdg);
+        }
+        if let Some(from_env) = from_env {
+            process.env("UPDATE_ALL_COMPLETION_ROOT", from_env);
+        }
+        if let Some(from_cli) = from_cli {
+            process.arg("--managed-root").arg(from_cli);
+        }
+        let output = process.output().expect("run read-only completion status");
+        assert!(fs::read_dir(&home_path).unwrap().next().is_none());
+        output
+    };
+    let assert_root = |case: &str, output: Output, expected: &Path| {
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{case}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("status JSON");
+        assert_eq!(
+            report["root"].as_str().map(Path::new),
+            Some(expected),
+            "{case}"
+        );
+    };
+
+    for (case, xdg) in [
+        ("unset XDG data home", None),
+        ("empty XDG data home", Some(Path::new(""))),
+        ("relative XDG data home", Some(Path::new("relative-data"))),
+    ] {
+        assert_root(case, run(xdg, None, None), &fallback);
+    }
+    assert_root(
+        "absolute XDG data home",
+        run(Some(&xdg_data), None, None),
+        &xdg_data.join("update-all/completions"),
+    );
+    assert_root(
+        "absolute environment override",
+        run(Some(&xdg_data), Some(&configured), None),
+        &configured,
+    );
+    assert_root(
+        "absolute CLI override",
+        run(Some(&xdg_data), Some(&configured), Some(&explicit)),
+        &explicit,
+    );
+
+    let relative = Path::new("relative-override");
+    for output in [
+        run(Some(&xdg_data), Some(relative), None),
+        run(Some(&xdg_data), Some(&configured), Some(relative)),
+    ] {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("managed completion root must be absolute"));
+    }
+}
+
+#[cfg(unix)]
 fn admission_fixture(home: &TempDir, engine: &str, extra: &str) -> std::path::PathBuf {
     let config_dir = home.path().join("config/update-all");
     let catalog_dir = config_dir.join("catalog.d/local");

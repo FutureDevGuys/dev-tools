@@ -977,8 +977,12 @@ pub(crate) fn default_completion_managed_root() -> PathBuf {
         }
     }
 
-    if let Some(xdg_data_home) = env::var_os("XDG_DATA_HOME") {
-        return PathBuf::from(xdg_data_home).join("update-all/completions");
+    // The XDG specification ignores empty and relative base directories on Unix.
+    if let Some(xdg_data_home) = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| !cfg!(unix) || path.is_absolute())
+    {
+        return xdg_data_home.join("update-all/completions");
     }
 
     if let Some(home) = env::var_os("HOME") {
