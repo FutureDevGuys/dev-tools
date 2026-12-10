@@ -972,7 +972,7 @@ impl App {
                 Err(code) => return Ok(code),
             };
         }
-        if self.options.mode == CommandMode::Sync {
+        if matches!(self.options.mode, CommandMode::Sync | CommandMode::Status) {
             if let Err(code) = self.prepare_updates() {
                 return Ok(code);
             }
