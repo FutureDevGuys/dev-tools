@@ -189,7 +189,7 @@ impl Report {
 
     pub fn render_human(&self, verbose: bool) -> String {
         if self.records.is_empty() {
-            return "No entries defined in config; nothing to do.\n".to_owned();
+            return "No entries selected; nothing to do.\n".to_owned();
         }
         let scope_width = self
             .records
