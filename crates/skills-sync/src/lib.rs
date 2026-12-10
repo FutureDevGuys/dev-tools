@@ -200,6 +200,7 @@ struct Options {
     link_policy: LinkPolicy,
     adopt_policy: Option<AdoptPolicy>,
     agent_link_policy: Option<AgentLinkPolicy>,
+    agent_link_policy_from_cli: bool,
     agent_dirs: Vec<PathBuf>,
     adopt_source: String,
     adopt_skill: String,
@@ -582,6 +583,7 @@ impl Options {
             agent_link_policy: env_string("SKILLS_SYNC_AGENT_LINK_POLICY")
                 .map(|value| AgentLinkPolicy::parse(&value))
                 .transpose()?,
+            agent_link_policy_from_cli: false,
             agent_dirs: env_paths("SKILLS_SYNC_AGENT_DIRS"),
             adopt_source: String::new(),
             adopt_skill: String::new(),
@@ -737,6 +739,7 @@ impl Options {
                 "--agent-link-policy" => {
                     let value = required_value(&args, index, "--agent-link-policy")?;
                     options.agent_link_policy = Some(AgentLinkPolicy::parse(value)?);
+                    options.agent_link_policy_from_cli = true;
                     index += 2;
                 }
                 "--agent-dir" => {
@@ -2532,7 +2535,10 @@ impl App {
                 }
             }
             if !self.payload.agent_link_issues.is_empty()
-                && (self.options.mode == CommandMode::Doctor || self.options.verbose)
+                && (self.options.mode == CommandMode::Doctor
+                    || self.options.verbose
+                    || (self.options.agent_link_policy_from_cli
+                        && self.options.agent_link_policy == Some(AgentLinkPolicy::Warn)))
             {
                 println!(
                     "{} {} {} agent skill link issue(s)",
