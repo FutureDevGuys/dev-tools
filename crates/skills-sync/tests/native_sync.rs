@@ -250,24 +250,95 @@ fn old_provider_is_rejected_before_it_can_ignore_update_selection_flags() {
     assert!(!fixture.calls().contains("\"update\""));
 }
 
+fn preview_file_state(
+    root: &Path,
+) -> Vec<(std::path::PathBuf, fs::FileType, std::time::SystemTime)> {
+    let call_log = root.join("provider-calls");
+    let mut pending = vec![root.to_path_buf()];
+    let mut entries = Vec::new();
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path == call_log {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                pending.push(path.clone());
+            }
+            entries.push((path, meta.file_type(), meta.modified().unwrap()));
+        }
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    entries
+}
+
 #[test]
-fn status_and_sync_preview_do_not_update_or_change_payloads() {
+fn status_reports_the_sync_preview_without_applying_or_changing_state() {
     let fixture = Fixture::new();
     let payload_path = fixture.home().join(".agents/skills/tracked/SKILL.md");
     let lock_path = fixture.home().join(".agents/skills-lock.json");
+    let alias = fixture.home().join(".agents/.skill-lock.json");
     let payload = fs::read(&payload_path).unwrap();
     let lock = fs::read(&lock_path).unwrap();
-    for args in [
+    let lock_target = fs::read_link(&alias).unwrap();
+    fs::write(fixture.home().join("provider-calls"), "").unwrap();
+    let before = preview_file_state(fixture.home());
+    let policies = [
+        "--adopt-policy",
+        "off",
+        "--link-policy",
+        "off",
+        "--agent-link-policy",
+        "off",
+    ];
+    let mut reports = Vec::new();
+    let list_call = "\"list\" \"-g\" \"--json\"\n";
+    for (index, args) in [
+        &["sync", "--dry-run"][..],
+        &["status"][..],
         &["status", "--apply"][..],
         &["sync", "--dry-run", "--apply"][..],
-    ] {
-        fixture.payload(args);
-        assert_eq!(fs::read(&payload_path).unwrap(), payload);
-        assert_eq!(fs::read(&lock_path).unwrap(), lock);
-        assert!(!fixture.home().join(".claude").exists());
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let report = fixture.payload(&[args, &policies].concat());
+        assert_eq!(report["applied"], json!([]), "{args:?}");
+        assert_eq!(report["applied_agent_repairs"], json!([]), "{args:?}");
+        assert_eq!(fixture.calls(), list_call.repeat(index + 1), "{args:?}");
+        assert_eq!(preview_file_state(fixture.home()), before, "{args:?}");
+        assert_eq!(fs::read(&payload_path).unwrap(), payload, "{args:?}");
+        assert_eq!(fs::read(&lock_path).unwrap(), lock, "{args:?}");
+        assert_eq!(fs::read_link(&alias).unwrap(), lock_target, "{args:?}");
+        reports.push(report);
     }
-    assert!(!fixture.calls().contains("\"update\""));
-    assert!(!fixture.calls().contains("\"add\""));
+    let sync_preview = &reports[0];
+    let plan = sync_preview["planned_commands"].as_array().unwrap();
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0]["reason"], "update");
+    assert_eq!(plan[0]["skills"], json!(["tracked"]));
+    assert_eq!(
+        plan[0]["argv"],
+        json!([
+            fixture.home().join("provider"),
+            "update",
+            "-g",
+            "-y",
+            "tracked"
+        ])
+    );
+    assert_eq!(sync_preview["global_desired"][0]["name"], "tracked");
+    assert_eq!(sync_preview["global_installed"][0]["name"], "tracked");
+    for preview in &reports[1..] {
+        for key in ["global_desired", "global_installed", "planned_commands"] {
+            assert_eq!(
+                preview[key], sync_preview[key],
+                "{}: {key}",
+                preview["command"]
+            );
+        }
+    }
 }
 
 #[test]

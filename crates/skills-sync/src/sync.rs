@@ -85,7 +85,7 @@ impl App {
             && same_path(Path::new(&skill.path), &expected)
     }
 
-    pub(super) fn prepare_updates(&mut self) -> std::result::Result<(), i32> {
+    fn plan_updates(&mut self) -> std::result::Result<(), i32> {
         let mut scopes = Vec::new();
         if self.include_global {
             scopes.push("global");
@@ -173,7 +173,16 @@ impl App {
                 argv,
             });
         }
-        if self.options.dry_run || !self.options.apply || self.payload.planned_commands.is_empty() {
+        Ok(())
+    }
+
+    pub(super) fn prepare_updates(&mut self) -> std::result::Result<(), i32> {
+        self.plan_updates()?;
+        if self.options.mode != CommandMode::Sync
+            || self.options.dry_run
+            || !self.options.apply
+            || self.payload.planned_commands.is_empty()
+        {
             return Ok(());
         }
         let updates = self.payload.planned_commands.clone();
