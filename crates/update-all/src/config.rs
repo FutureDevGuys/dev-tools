@@ -1,5 +1,6 @@
 use crate::cli::{EngineMode, UiMode};
 use crate::completions::registry::{Registry, RegistryProvider, RegistryTool};
+use crate::tasks::validate_catalog_task_order;
 use crate::updaters::{
     builtin_catalog, builtin_windows_foundations, BuiltinReportParser, HostOs, PrivilegeMode,
 };
@@ -1941,16 +1942,8 @@ pub fn load_runtime_config(config_path_cli: Option<PathBuf>) -> Result<RuntimeCo
         tasks: task_map,
         updaters: UpdaterConfig {
             run_all_detected: run_all_detected.unwrap_or(true),
-            include: include
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| v.to_ascii_lowercase())
-                .collect(),
-            exclude: exclude
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| v.to_ascii_lowercase())
-                .collect(),
+            include: configured_task_selectors(include),
+            exclude: configured_task_selectors(exclude),
             privilege_mode,
             custom_tasks,
             bootstrap: BootstrapConfig {
@@ -1989,12 +1982,34 @@ pub fn init_config_file(path: Option<PathBuf>, force: bool) -> Result<PathBuf> {
     Ok(out_path)
 }
 
+fn configured_task_selectors(values: Option<Vec<String>>) -> BTreeSet<String> {
+    values
+        .unwrap_or_default()
+        .into_iter()
+        .map(|value| value.to_ascii_lowercase())
+        .collect()
+}
+
+fn validate_config_catalogs(path: Option<&Path>, updaters: FileUpdaterConfig) -> Result<()> {
+    let tasks = parse_custom_tasks(collect_updater_task_configs(
+        path,
+        updaters.catalogs,
+        updaters.tasks,
+    )?)?;
+    validate_catalog_task_order(
+        &tasks,
+        updaters.run_all_detected.unwrap_or(true),
+        &configured_task_selectors(updaters.include),
+        &configured_task_selectors(updaters.exclude),
+    )
+}
+
 pub fn validate_config(path: Option<PathBuf>, strict: bool) -> Result<ConfigValidationReport> {
     let resolved = resolve_config_path(path)?;
 
     let Some(cfg_path) = resolved.clone() else {
         // Runtime defaults still discover user catalogs without a primary config.
-        parse_custom_tasks(collect_updater_task_configs(None, None, None)?)?;
+        validate_config_catalogs(None, FileUpdaterConfig::default())?;
         return Ok(ConfigValidationReport {
             path: None,
             warnings: vec!["no config file found; using runtime defaults".to_string()],
@@ -2049,9 +2064,7 @@ pub fn validate_config(path: Option<PathBuf>, strict: bool) -> Result<ConfigVali
         parse_parallel_job_count(jobs).context("validate engine.jobs")?;
     }
 
-    let up = parsed.updaters.unwrap_or_default();
-    let tasks = collect_updater_task_configs(Some(&cfg_path), up.catalogs, up.tasks)?;
-    parse_custom_tasks(tasks)?;
+    validate_config_catalogs(Some(&cfg_path), parsed.updaters.unwrap_or_default())?;
 
     if let Some(bootstrap) = parsed.bootstrap {
         if let Some(foundations) = bootstrap.windows_foundations {
