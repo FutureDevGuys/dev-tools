@@ -44,6 +44,55 @@ fn viewport_screen(model: &Model, size: Rect) -> String {
 }
 
 #[test]
+fn zero_retention_log_viewports_show_omissions_without_retaining_lines() {
+    for transport_omitted in [false, true] {
+        let mut model = Model::new(0, true, true);
+        model.register_task("t".into(), "Test".into(), Vec::new(), false);
+        let task_text = |model: &Model| {
+            viewport_text(render_focused_task_logs_viewport(model, 0, 160, 1, false))
+        };
+        let global_text =
+            |model: &Model| viewport_text(render_global_logs_viewport(model, 0, 160, 1, false));
+        assert_eq!(task_text(&model), ["No logs yet."]);
+        assert_eq!(global_text(&model), ["No logs yet."]);
+
+        if transport_omitted {
+            model.record_display_omission("t", 2);
+            model.record_display_omission(RUN_LOG_SCOPE, 1);
+        } else {
+            for text in ["first record", "second record"] {
+                model.push_task_log(viewport_record(text.into(), LogLevel::Info));
+            }
+            model.push_task_log(LogRecord {
+                task_id: RUN_LOG_SCOPE.into(),
+                ..viewport_record("run record".into(), LogLevel::Info)
+            });
+        }
+
+        assert!(model.tasks["t"].logs.is_empty());
+        assert!(model.global_logs.is_empty());
+        assert_eq!(model.tasks["t"].logs_dropped, 2);
+        assert_eq!(model.global_logs_dropped, 3);
+        let task = task_text(&model).join("\n");
+        assert!(task.contains("omitted 2 lines in this task"), "{task}");
+        assert!(task.contains("press m for full task log"), "{task}");
+        let global = global_text(&model).join("\n");
+        assert!(global.contains("omitted 3 global lines"), "{global}");
+        assert!(global.contains("press m for full run log"), "{global}");
+
+        let screen = viewport_screen(&model, Rect::new(0, 0, 140, 40));
+        assert!(
+            screen.contains("Task Logs: 2 omitted (m: full log)"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("Global Logs: 3 omitted (m: full log)"),
+            "{screen}"
+        );
+    }
+}
+
+#[test]
 fn actual_log_viewports_scroll_within_one_ten_row_record() {
     for include_task in [false, true] {
         let width = if include_task { 12 } else { 10 };

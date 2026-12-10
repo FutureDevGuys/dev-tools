@@ -139,7 +139,7 @@ impl DisplayLogBacklog {
 
     fn push(&mut self, record: LogRecord) {
         let bytes = Self::record_bytes(&record);
-        if bytes > DASHBOARD_LOG_BACKLOG_BYTES {
+        if self.max_records == 0 || bytes > DASHBOARD_LOG_BACKLOG_BYTES {
             self.omit(&record.task_id);
             return;
         }
@@ -379,7 +379,7 @@ pub(crate) fn dashboard_channel(
     let logs = Arc::new(Mutex::new(DisplayLogBacklog {
         records: VecDeque::new(),
         bytes: 0,
-        max_records: max_records.max(1),
+        max_records,
         omitted,
         omission_order: VecDeque::new(),
         omission_next: true,
