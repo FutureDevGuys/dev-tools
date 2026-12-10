@@ -158,7 +158,7 @@ pub struct Cli {
     pub print_example: bool,
 
     /// Initialize a root manifest, entries directory, and sample entry.
-    #[arg(long, conflicts_with = "dry_run")]
+    #[arg(long, conflicts_with_all = ["dry_run", "validate"])]
     pub init: bool,
 
     /// Permit --init to overwrite existing scaffold files.
