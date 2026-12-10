@@ -48,6 +48,9 @@ impl Fixture {
         }
     }
     fn run(&self, args: &[&str]) -> Output {
+        self.run_with_output(args, "--json")
+    }
+    fn run_with_output(&self, args: &[&str], format: &str) -> Output {
         Command::new(env!("CARGO_BIN_EXE_skills-sync"))
             .env_clear()
             .env("HOME", self.home())
@@ -55,7 +58,7 @@ impl Fixture {
             .env("PATH", "/nonexistent")
             .current_dir(self.home())
             .args(args)
-            .args(["--global", "--json", "--skills-cmd"])
+            .args(["--global", format, "--skills-cmd"])
             .arg(self.home().join("provider"))
             .output()
             .unwrap()
@@ -339,6 +342,80 @@ fn status_reports_the_sync_preview_without_applying_or_changing_state() {
             );
         }
     }
+}
+
+#[test]
+fn status_warn_reports_broken_agent_links_in_the_terminal_without_applying() {
+    let fixture = Fixture::new();
+    fixture.lock(&[]);
+    let lock = fixture.home().join(".agents/skills-lock.json");
+    let installed = fixture.home().join(".agents/skills/tracked/SKILL.md");
+    let link = fixture.home().join(".claude/skills/stale-link");
+    let target = Path::new("missing-payload");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(target, &link).unwrap();
+    fs::write(fixture.home().join("list-only"), "").unwrap();
+    fs::write(fixture.home().join("provider-calls"), "").unwrap();
+    let lock_bytes = fs::read(&lock).unwrap();
+    let payload_bytes = fs::read(&installed).unwrap();
+    let before = preview_file_state(fixture.home());
+    let mut calls = 0;
+    let mut status = |flags: &[&str], format: &str| {
+        let args = [
+            &["status", "--adopt-policy", "off", "--link-policy", "off"][..],
+            flags,
+        ]
+        .concat();
+        let output = fixture.run_with_output(&args, format);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+        calls += 1;
+        assert_eq!(
+            fixture.calls(),
+            "\"list\" \"-g\" \"--json\"\n".repeat(calls)
+        );
+        assert_eq!(preview_file_state(fixture.home()), before, "{args:?}");
+        assert_eq!(fs::read(&lock).unwrap(), lock_bytes);
+        assert_eq!(fs::read(&installed).unwrap(), payload_bytes);
+        assert_eq!(fs::read_link(&link).unwrap().as_path(), target);
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let warn = ["--agent-link-policy", "warn"];
+    let quiet = status(&[&warn[..], &["--quiet"]].concat(), "--no-color");
+    assert!(quiet.is_empty(), "{quiet}");
+    let report: Value = serde_json::from_str(&status(&warn, "--json")).unwrap();
+    assert_eq!(report["agent_link_policy"], "warn");
+    assert_eq!(report["agent_link_issues"].as_array().unwrap().len(), 1);
+    assert_eq!(report["agent_link_issues"][0]["kind"], "broken_symlink");
+    assert_eq!(report["agent_link_issues"][0]["name"], "stale-link");
+    for key in [
+        "planned_agent_repairs",
+        "applied_agent_repairs",
+        "planned_commands",
+        "applied",
+    ] {
+        assert_eq!(report[key], json!([]), "{key}");
+    }
+
+    let off = status(&["--agent-link-policy", "off"], "--no-color");
+    assert!(
+        off.contains("selected scopes already match their lock files"),
+        "{off}"
+    );
+    assert!(!off.contains("stale-link"), "{off}");
+    let default = status(&[], "--no-color");
+    assert!(
+        default.contains("remove-broken-symlink") && default.contains("stale-link"),
+        "{default}"
+    );
+
+    let plain = status(&warn, "--no-color");
+    assert!(
+        plain.contains("broken_symlink") && plain.contains("stale-link"),
+        "{plain}"
+    );
+    assert!(!plain.contains("remove-broken-symlink"), "{plain}");
 }
 
 #[test]
