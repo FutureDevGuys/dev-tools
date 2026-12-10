@@ -113,6 +113,134 @@ fn repair_applies_existing_lock_workflow_and_repeats_without_repair() {
     assert_eq!(repair_result(home.path(), "doctor", false), repeated);
 }
 
+#[cfg(target_os = "linux")]
+fn malformed_lock_case(args: &[&str], linked: bool, dry_run: bool, json: bool) {
+    use std::{fs, os::unix::fs::symlink};
+
+    let home = tempfile::tempdir().unwrap();
+    let agents = home.path().join(".agents");
+    fs::create_dir(&agents).unwrap();
+    let lock = agents.join("skills-lock.json");
+    let contents = br#"{"version":3,"skills":{"still-recoverable":"#;
+    let data = if linked {
+        symlink("my-lock.json", &lock).unwrap();
+        agents.join("my-lock.json")
+    } else {
+        lock.clone()
+    };
+    fs::write(&data, contents).unwrap();
+    // This provider visibly records even an inventory read and otherwise succeeds.
+    fs::write(
+        home.path().join("provider.sh"),
+        ": > provider-called\nprintf '[]'\n",
+    )
+    .unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_skills-sync"));
+    command
+        .env_clear()
+        .env("HOME", home.path())
+        .env("TMPDIR", home.path())
+        .env("PATH", "/nonexistent")
+        .current_dir(home.path())
+        .args(args)
+        .args(["--global", "--skills-cmd", "/bin/sh ./provider.sh"]);
+    if dry_run {
+        command.arg("--dry-run");
+    }
+    if json {
+        command.arg("--json");
+    }
+    let output = command.output().unwrap();
+    assert_eq!(
+        fs::read(&data).unwrap(),
+        contents,
+        "{args:?} changed the lock"
+    );
+    if linked {
+        assert_eq!(
+            fs::read_link(&lock).unwrap(),
+            std::path::Path::new("my-lock.json")
+        );
+    }
+    assert!(
+        !home.path().join("provider-called").exists(),
+        "{args:?} ran the provider"
+    );
+    assert!(
+        !output.status.success(),
+        "{args:?} reported success: {output:?}"
+    );
+    let path = lock.to_str().unwrap();
+    if json {
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            result["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|error| error.as_str().is_some_and(|message| message.contains(path))),
+            "{result}"
+        );
+        assert!(
+            result["planned_lock_repairs"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "{result}"
+        );
+    } else {
+        let diagnostic = String::from_utf8(output.stderr).unwrap();
+        assert!(diagnostic.contains(path), "{diagnostic}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn malformed_lock_refuses_all_repair_commands_without_touching_regular_or_linked_data() {
+    for command in [&["repair"][..], &["doctor"][..], &["lock", "repair"][..]] {
+        for linked in [false, true] {
+            malformed_lock_case(command, linked, false, true);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn malformed_lock_dry_run_reports_failure_instead_of_planning_a_replacement() {
+    for command in [&["repair"][..], &["doctor"][..], &["lock", "repair"][..]] {
+        malformed_lock_case(command, false, true, true);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn malformed_lock_human_diagnostic_identifies_which_file_needs_repair() {
+    for command in [&["repair"][..], &["doctor"][..], &["lock", "repair"][..]] {
+        malformed_lock_case(command, false, false, false);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn genuinely_dangling_default_lock_still_bootstraps_without_creating_its_missing_target() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let home = tempfile::tempdir().unwrap();
+    let agents = home.path().join(".agents");
+    fs::create_dir(&agents).unwrap();
+    let lock = agents.join("skills-lock.json");
+    symlink("removed-target", &lock).unwrap();
+
+    let result = repair_result(home.path(), "repair", false);
+    assert!(result["errors"].as_array().unwrap().is_empty());
+    assert!(fs::symlink_metadata(&lock).unwrap().is_file());
+    let bootstrapped: serde_json::Value =
+        serde_json::from_slice(&fs::read(&lock).unwrap()).unwrap();
+    assert_eq!(bootstrapped["skills"], serde_json::json!({}));
+    assert!(!agents.join("removed-target").exists());
+}
+
 #[test]
 fn completion_is_static_despite_invalid_operational_environment() {
     for shell in ["bash", "zsh", "fish", "elvish", "powershell"] {
