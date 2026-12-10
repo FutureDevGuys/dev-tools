@@ -127,16 +127,22 @@ pub(crate) fn prune_runs(
     protected_run: Option<&Path>,
     dry_run: bool,
 ) -> Result<RunPruneReport> {
-    if !root.exists() {
-        return Ok(RunPruneReport {
-            dry_run,
-            removed: Vec::new(),
-            retained: Vec::new(),
-            reclaimed_bytes: 0,
-        });
-    }
-    let root_metadata = fs::symlink_metadata(root)
-        .with_context(|| format!("inspect run root {}", root.display()))?;
+    // A trailing slash or `/.` makes the host follow a final symlink.
+    // Trim those suffixes for this lookup without rewriting any ancestor or `..`.
+    let root_metadata = match fs::symlink_metadata(root.components().as_path()) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(RunPruneReport {
+                dry_run,
+                removed: Vec::new(),
+                retained: Vec::new(),
+                reclaimed_bytes: 0,
+            });
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("inspect run root {}", root.display()));
+        }
+    };
     if !root_metadata.file_type().is_dir() {
         anyhow::bail!("run root is not a real directory: {}", root.display());
     }
