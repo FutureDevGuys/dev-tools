@@ -1500,8 +1500,9 @@ fn collect_updater_task_configs(
 
     for catalog_path in catalog_paths.unwrap_or_default() {
         let catalog_path = resolve_updater_catalog_path(config_path, &catalog_path)?;
-        explicit_paths.insert(catalog_path.clone());
         let catalog = parse_updater_catalog_file(&catalog_path)?;
+        explicit_paths.insert(catalog_path.clone());
+        explicit_paths.insert(updater_catalog_discovery_key(&catalog_path));
         let source = format!("updater catalog {}", catalog_path.display());
         for (id, raw) in catalog.tasks.unwrap_or_default() {
             insert_updater_task_config(&mut tasks, &mut sources, id, raw, source.clone())?;
@@ -1509,7 +1510,10 @@ fn collect_updater_task_configs(
     }
 
     for (namespace, catalog_path) in discovered_updater_catalogs(config_path)? {
-        if explicit_paths.contains(&catalog_path) {
+        if explicit_paths.contains(&catalog_path)
+            || (!explicit_paths.is_empty()
+                && explicit_paths.contains(&updater_catalog_discovery_key(&catalog_path)))
+        {
             continue;
         }
         let catalog = parse_updater_catalog_file(&catalog_path)?;
@@ -1528,6 +1532,28 @@ fn collect_updater_task_configs(
     }
 
     Ok(CollectedUpdaterTaskConfigs { tasks, sources })
+}
+
+fn updater_catalog_discovery_key(path: &Path) -> PathBuf {
+    // Let the filesystem resolve directory aliases, including `..` after a symlink.
+    // Keep the final entry name distinct and never use this key for admission, reads or diagnostics.
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(parent) = parent.canonicalize() {
+            return parent.join(name);
+        }
+    }
+    // Comparison is best-effort: preserve path lookup even when a parent cannot be resolved.
+    if !path.is_absolute() {
+        if let Ok(cwd) = env::current_dir() {
+            return cwd.join(path);
+        }
+    }
+    path.to_path_buf()
 }
 
 fn validate_custom_task_references(
