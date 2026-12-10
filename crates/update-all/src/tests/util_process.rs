@@ -221,7 +221,7 @@ fn capture_timeout_preserves_partial_output_and_settles_owned_io() {
         assert!(process_timed_out(&error));
         assert_eq!(
             error.to_string(),
-            format!("timeout running {}", tool.display())
+            format!("timeout running {} after 500ms", tool.display())
         );
         let partial = process_exit_output(&error).unwrap();
         assert!(partial.contains("observed package progress"));

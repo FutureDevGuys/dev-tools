@@ -34,6 +34,8 @@ evidence, not a substring in ordinary progress such as locked dependency fetchin
 Unclassified command failures keep their original failure context; explicit
 contention in an unknown task remains diagnostic-only and never authorizes replay.
 
+Recorded timeout diagnostics name the executed program and its configured deadline for every provider. Primary commands and pre-commands also name the selected task policy. A pre-command failure identifies the phase and prevents the primary command from running. Provider output alone cannot establish a runner deadline.
+
 The command deadline uses one monotonic start through the direct-child wait and
 owned capture/input settlement. A direct child exiting does not grant an
 unbounded drain interval to descendants retaining its pipes. If that interval
@@ -76,6 +78,8 @@ Ordinary command tasks preserve the execution owner's typed cancellation error t
 The foreground log viewer uses `less +G -K -R -S`. Active and completed logs open at the end in normal browsing mode, where `q` returns to the dashboard. `F` explicitly enters follow mode; Ctrl-C returns from that mode or ordinary browsing. The `tail -f` fallback still requires Ctrl-C, not `q`. Less's documented interrupt exit status 2 means the user dismissed that viewer with Ctrl-C, so it resumes the dashboard without a failure advisory. This numeric status convention applies only to Less. On Unix, the native tail fallback terminates on SIGINT when dismissed with Ctrl-C; that signal is accepted only for tail. Launch errors, other nonzero statuses and other signal termination remain failures. On Linux, the shared inherited-command owner gives the viewer its own foreground process group and restores dashboard ownership after it exits. Terminal Ctrl-C therefore reaches the viewer, not the updater. A process-directed SIGINT to the updater remains genuine cancellation: the existing signal handler requests cancellation and the inherited-command owner settles the viewer before returning. Non-Linux platforms retain the previous launch and signal-suppression behavior; this change does not qualify their interrupt isolation.
 
 ## Verification
+
+- `deadline_names_the_provider_and_policy_and_stops_further_work`
 
 - `unknown_task_recovery_requires_lock_contention_evidence`
 - `custom_task_lock_diagnostics_never_add_implicit_replay`

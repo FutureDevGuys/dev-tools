@@ -1111,7 +1111,7 @@ fn persist_ui_choice(ui: UiMode) {
 
 fn resolve_task_policies(cfg: &crate::config::RuntimeConfig) -> TaskPolicies {
     let npm_install_default = env_u64("UPDATE_ALL_NPM_INSTALL_TIMEOUT_SECS", 180);
-    let pipx_upgrade_default = env_u64("UPDATE_ALL_PIPX_UPGRADE_TIMEOUT_SECS", 180);
+    let pipx_upgrade_default = env_u64("UPDATE_ALL_PIPX_UPGRADE_TIMEOUT_SECS", 600);
     TaskPolicies {
         npm_install: cfg
             .policy_or_default("npm_install", TaskPolicy::new(npm_install_default, 0, 0)),

@@ -30,16 +30,11 @@ Omitted fields become `timeout_secs = 60`, `retries = 0`, and
 `retry_backoff_secs = 0`. A table containing only `retries` therefore selects a
 60-second timeout rather than retaining the built-in timeout.
 
-For `pipx_upgrade`, the complete table takes precedence over
-`UPDATE_ALL_PIPX_UPGRADE_TIMEOUT_SECS`. That environment variable supplies the
-fallback only when the table is absent; the built-in fallback is 180 seconds.
-This complete example retains that built-in timeout and disables configured
-additional attempts. When editing an existing policy, retain its custom timeout
-unless the timeout change is intentional.
+For `pipx_upgrade`, the complete table takes precedence over `UPDATE_ALL_PIPX_UPGRADE_TIMEOUT_SECS`. That environment variable supplies the fallback only when the table is absent; the built-in fallback is 600 seconds. This complete example retains that built-in timeout and disables configured additional attempts. When editing an existing policy, retain its custom timeout unless the timeout change is intentional.
 
 ```toml
 [tasks.pipx_upgrade]
-timeout_secs = 180
+timeout_secs = 600
 retries = 0
 retry_backoff_secs = 0
 ```
