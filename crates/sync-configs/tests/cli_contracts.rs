@@ -395,6 +395,61 @@ fn dry_run_init_is_rejected_instead_of_writing() {
 }
 
 #[test]
+fn validate_init_is_rejected_before_scaffolding_or_logging() {
+    for force_init in [false, true] {
+        let root = TempDir::new().expect("tempdir");
+        let manifest = root.path().join("manifest.yaml");
+        let original = b"# keep this manifest\nentries: []\n";
+        if force_init {
+            fs::write(&manifest, original).expect("existing manifest");
+        }
+
+        let mut command = sync_configs();
+        command
+            .current_dir(root.path())
+            .env("HOME", root.path())
+            .env("USERPROFILE", root.path())
+            .env("XDG_STATE_HOME", root.path())
+            .env("LOCALAPPDATA", root.path())
+            .arg("--config")
+            .arg(&manifest)
+            // An invalid log root fences off writes even if the parser lets this combination through.
+            .args(["--validate", "--init", "--log-root", "relative-run-root"]);
+        if force_init {
+            command.arg("--force-init");
+        }
+        let output = command.output().expect("run parser");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "force_init={force_init}: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(
+            stderr.contains("cannot be used")
+                && stderr.contains("--init")
+                && stderr.contains("--validate"),
+            "force_init={force_init}: {stderr}",
+        );
+
+        let paths = fs::read_dir(root.path())
+            .expect("fixture contents")
+            .map(|entry| entry.expect("fixture entry").path())
+            .collect::<Vec<_>>();
+        if force_init {
+            assert_eq!(paths, vec![manifest.clone()]);
+            assert_eq!(
+                fs::read(&manifest).expect("preserved manifest").as_slice(),
+                original
+            );
+        } else {
+            assert!(paths.is_empty(), "unexpected outputs: {paths:?}");
+        }
+    }
+}
+
+#[test]
 fn native_completion_is_available_for_every_supported_shell() {
     for shell in ["bash", "zsh", "fish", "elvish", "powershell"] {
         let output = sync_configs()
