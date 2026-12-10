@@ -1,0 +1,93 @@
+# Verification branch only; this file is not part of the product change.
+name: Sync Configs missing-source recovery diagnostic
+
+on:
+  push:
+    branches:
+      - night-forge/proof-sync-configs-missing-source
+
+permissions:
+  contents: read
+
+jobs:
+  manifest:
+    if: github.repository == 'FutureDevGuys/dev-tools' && github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      RUSTUP_DIST_SERVER: https://static.rust-lang.org
+      BASE: ffbcdee828cc0a5574b8eff9c5593f730059e488
+    steps:
+      - name: Check out exact proof source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Verify exact checkout and Rust 1.100.1
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse 'HEAD^^')" = "$BASE"
+          pin=1.100.1
+          matches() {
+            local r c
+            r=$(rustup run "$1" rustc --version) || return 1
+            c=$(rustup run "$1" cargo --version) || return 1
+            [[ "$r" == "rustc $pin "* && "$c" == "cargo $pin "* ]]
+          }
+          if matches stable 2>/dev/null; then
+            selected=stable
+          else
+            selected="$pin"
+            matches "$selected" 2>/dev/null || rustup toolchain install "$selected" --profile minimal --no-self-update
+          fi
+          matches "$selected"
+          rustup run "$selected" rustc --version
+          rustup run "$selected" cargo --version
+          printf 'RUSTUP_TOOLCHAIN=%s\nCARGO_TARGET_DIR=%s/sync-configs-target\n' "$selected" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Reproduce both silent skips against unchanged product sources
+        run: |
+          set -euo pipefail
+          prod=(crates/sync-configs/src/engine.rs crates/sync-configs/src/overlay/transaction.rs)
+          revert_sources() { git restore --source="$GITHUB_SHA" --worktree -- "${prod[@]}"; }
+          trap revert_sources EXIT
+          for f in "${prod[@]}"; do git show "$BASE:$f" > "$f"; done
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+          status=0
+          cargo test --locked --offline -p sync-configs --test native_integration_contracts \
+            manifest_missing_overlay_source_with_pending -- --test-threads=1 --nocapture \
+            > "$RUNNER_TEMP/sync-configs-expected-red.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/sync-configs-expected-red.txt"
+          test "$status" -ne 0
+          grep -F 'manifest_missing_overlay_source_with_pending_target_journal_is_an_error ... FAILED' "$RUNNER_TEMP/sync-configs-expected-red.txt"
+          grep -F 'manifest_missing_overlay_source_with_pending_receipt_reservation_is_an_error ... FAILED' "$RUNNER_TEMP/sync-configs-expected-red.txt"
+          test "$(grep -Fc 'apply and dry-run must both fail in human and JSON modes' "$RUNNER_TEMP/sync-configs-expected-red.txt")" = 2
+          grep -F '[(Some(0), Some(0)), (Some(0), Some(0))]' "$RUNNER_TEMP/sync-configs-expected-red.txt"
+          grep -F '0 passed; 2 failed; 0 ignored' "$RUNNER_TEMP/sync-configs-expected-red.txt"
+
+      - name: Run both public CLI regressions on exact candidate
+        run: |
+          set -euo pipefail
+          git diff --exit-code
+          cargo test --locked --offline -p sync-configs --test native_integration_contracts \
+            manifest_missing_overlay_source_with_pending -- --test-threads=1 --nocapture \
+            | tee "$RUNNER_TEMP/sync-configs-green.txt"
+          grep -F 'manifest_missing_overlay_source_with_pending_target_journal_is_an_error ... ok' "$RUNNER_TEMP/sync-configs-green.txt"
+          grep -F 'manifest_missing_overlay_source_with_pending_receipt_reservation_is_an_error ... ok' "$RUNNER_TEMP/sync-configs-green.txt"
+          grep -F '2 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/sync-configs-green.txt"
+
+      - name: Run locked Sync Configs package and public CLI test suite
+        run: |
+          set -euo pipefail
+          git diff --check "$BASE" HEAD
+          git diff --exit-code
+          cargo test --locked --offline -p sync-configs -- --test-threads=2
