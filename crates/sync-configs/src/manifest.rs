@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -1330,6 +1331,22 @@ fn entries_equivalent(left: &Entry, right: &Entry) -> bool {
         && left.exclusive_sibling_groups == right.exclusive_sibling_groups
 }
 
+fn target_key_ancestors(key: &Path, platform: PathPlatform) -> impl Iterator<Item = &Path> {
+    // On a non-Windows host, synthetic Windows keys still use backslashes.
+    let windows = if platform == PathPlatform::Windows && !cfg!(windows) {
+        key.to_str()
+    } else {
+        None
+    };
+    key.ancestors()
+        .skip(1)
+        .take_while(move |_| windows.is_none())
+        .chain(windows.into_iter().flat_map(|key| {
+            key.rmatch_indices('\\')
+                .map(move |(end, _)| Path::new(&key[..end]))
+        }))
+}
+
 pub fn deduplicate_and_validate_targets(
     entries: Vec<Entry>,
     context: &PathContext,
@@ -1356,6 +1373,45 @@ pub fn deduplicate_and_validate_targets(
         }
         positions.insert(key, deduplicated.len());
         deduplicated.push(entry);
+    }
+
+    for (key, &position) in &positions {
+        let child = &deduplicated[position];
+        if child.mode != Mode::Copy {
+            continue;
+        }
+        for ancestor_key in target_key_ancestors(key, context.platform) {
+            let Some(&ancestor_position) = positions.get(ancestor_key) else {
+                continue;
+            };
+            let ancestor = &deduplicated[ancestor_position];
+            if ancestor.mode != Mode::Copy
+                || !fs::symlink_metadata(&ancestor.source).is_ok_and(|source| source.is_file())
+                || !fs::symlink_metadata(&child.source)
+                    .is_ok_and(|source| source.is_file() || source.is_dir())
+            {
+                continue;
+            }
+            // An existing target may be deliberately skipped by convergence policy. Observe
+            // the actual spelling, retaining `..` but removing trailing separators so a
+            // dangling terminal symlink is not mistaken for an absent file target.
+            let observed: PathBuf = context.cwd.join(&ancestor.target).components().collect();
+            if fs::symlink_metadata(observed)
+                .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+            {
+                return Err(invalid(
+                    manifest_path,
+                    "manifest",
+                    format!(
+                        "file target conflict: '{}' would create {}, an ancestor of {} targeted by '{}'",
+                        ancestor.name,
+                        ancestor.target.display(),
+                        child.target.display(),
+                        child.name,
+                    ),
+                ));
+            }
+        }
     }
     Ok(deduplicated)
 }
