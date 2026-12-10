@@ -463,6 +463,84 @@ fn native_completion_is_available_for_every_supported_shell() {
 }
 
 #[test]
+fn dry_run_reports_no_selected_entries_without_writing() {
+    let root = TempDir::new().expect("tempdir");
+    let empty = root.path().join("empty.yaml");
+    let filtered = root.path().join("filtered.yaml");
+    let source = root.path().join("source.txt");
+    let target = root.path().join("target.txt");
+    let log_root = root.path().join("log");
+    let fixtures = [
+        (&empty, "entries: []\n"),
+        (
+            &filtered,
+            concat!(
+                "entries:\n  - name: fictional-entry\n    mode: copy\n",
+                "    source: ./source.txt\n    target: ./target.txt\n    profiles: [workstation]\n",
+            ),
+        ),
+        (&source, "fictional fixture\n"),
+    ];
+    for (path, contents) in fixtures {
+        fs::write(path, contents).expect("fixture");
+    }
+    let mtimes = || {
+        fixtures.map(|(path, _)| {
+            fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .expect("fixture mtime")
+        })
+    };
+    let original_mtimes = mtimes();
+    let dry_run = |manifest: &std::path::Path, profile: Option<&str>| {
+        let mut command = sync_configs();
+        command
+            .current_dir(root.path())
+            .env_clear()
+            .env("HOME", root.path().join("home"))
+            .env("USERPROFILE", root.path().join("home"))
+            .args(["--dry-run", "--no-color", "--log-style", "off", "--log-root"])
+            .arg(&log_root)
+            .arg("--config")
+            .arg(manifest);
+        if let Some(profile) = profile {
+            command.args(["--profile", profile]);
+        }
+        let output = command.output().expect("plan fixture");
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        String::from_utf8(output.stdout).expect("UTF-8 report")
+    };
+
+    for manifest in [&empty, &filtered] {
+        assert_eq!(
+            dry_run(manifest, None),
+            "No entries selected; nothing to do.\n",
+            "{}",
+            manifest.display(),
+        );
+    }
+    let selected = dry_run(&filtered, Some("workstation"));
+    assert!(
+        selected.contains("fictional-entry")
+            && selected.contains("would converge filesystem target")
+            && selected.contains("Summary: 1 updated,"),
+        "{selected}",
+    );
+
+    assert!(!target.exists());
+    assert!(!log_root.exists());
+    assert_eq!(mtimes(), original_mtimes);
+    for (path, contents) in fixtures {
+        assert_eq!(fs::read_to_string(path).expect("preserved fixture"), contents);
+    }
+    assert_eq!(
+        fs::read_dir(root.path()).expect("fixture directory").count(),
+        fixtures.len(),
+    );
+}
+
+#[test]
 fn list_profiles_json_uses_the_resolved_profile_selection() {
     let root = TempDir::new().expect("tempdir");
     let manifest = root.path().join("manifest.yaml");
