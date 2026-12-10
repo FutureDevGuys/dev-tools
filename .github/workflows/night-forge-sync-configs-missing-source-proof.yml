@@ -28,14 +28,16 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
 
       - name: Verify exact checkout and Rust 1.100.1
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse 'HEAD^^')" = "$BASE"
+          product=6ac3c54705d4145f495e216a06e21a311b6d95db
+          test "$(git rev-parse "$product^")" = "$BASE"
+          git diff --exit-code "$product" HEAD -- crates/sync-configs docs/sync-configs.md
           pin=1.100.1
           matches() {
             local r c
@@ -68,8 +70,8 @@ jobs:
             > "$RUNNER_TEMP/sync-configs-expected-red.txt" 2>&1 || status=$?
           cat "$RUNNER_TEMP/sync-configs-expected-red.txt"
           test "$status" -ne 0
-          grep -F 'manifest_missing_overlay_source_with_pending_target_journal_is_an_error ... FAILED' "$RUNNER_TEMP/sync-configs-expected-red.txt"
-          grep -F 'manifest_missing_overlay_source_with_pending_receipt_reservation_is_an_error ... FAILED' "$RUNNER_TEMP/sync-configs-expected-red.txt"
+          grep -F "thread 'manifest_missing_overlay_source_with_pending_target_journal_is_an_error'" "$RUNNER_TEMP/sync-configs-expected-red.txt"
+          grep -F "thread 'manifest_missing_overlay_source_with_pending_receipt_reservation_is_an_error'" "$RUNNER_TEMP/sync-configs-expected-red.txt"
           test "$(grep -Fc 'apply and dry-run must both fail in human and JSON modes' "$RUNNER_TEMP/sync-configs-expected-red.txt")" = 2
           grep -F '[(Some(0), Some(0)), (Some(0), Some(0))]' "$RUNNER_TEMP/sync-configs-expected-red.txt"
           grep -F '0 passed; 2 failed; 0 ignored' "$RUNNER_TEMP/sync-configs-expected-red.txt"
