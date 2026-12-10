@@ -643,6 +643,110 @@ fn post_hooks_do_not_run_after_missing_source() {
     assert!(!sandbox.path().join("post.marker").exists());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn manifest_missing_overlay_source_with_pending_target_journal_is_an_error() {
+    assert_manifest_missing_overlay_source_needs_recovery(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn manifest_missing_overlay_source_with_pending_receipt_reservation_is_an_error() {
+    assert_manifest_missing_overlay_source_needs_recovery(true);
+}
+
+#[cfg(target_os = "linux")]
+fn assert_manifest_missing_overlay_source_needs_recovery(receipt_only: bool) {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let sandbox = Sandbox::new();
+    let target = sandbox.write("output/target.json", br#"{"local":"keep","managed":1}"#);
+    let receipt = sandbox.write(
+        "state/sync-configs/overlays/missing-source-fixture.json",
+        br#"{"schema_version":1,"managed_overlay_id":"missing-source-fixture","managed_paths":[["managed"]]}"#,
+    );
+    fs::set_permissions(&receipt, fs::Permissions::from_mode(0o600)).unwrap();
+    let manifest = sandbox.manifest(&format!(
+        "entries:\n  - name: overlay\n    source: ./missing.json\n    target: {}\n    mode: json_overlay\n    reconcile_removed_keys: true\n    managed_overlay_id: missing-source-fixture\n",
+        target.display()
+    ));
+    let modes: [&[&str]; 2] = [&[], &["--dry-run"]];
+    let tracked = || {
+        (
+            snapshot(target.parent().unwrap()),
+            snapshot(receipt.parent().unwrap()),
+        )
+    };
+
+    let untouched = tracked();
+    for flags in modes {
+        let output = human_run(&sandbox, &manifest, flags);
+        assert_success(&output);
+        assert!(stdout_of(&output).contains("Skipped (missing source)"));
+        assert_eq!(tracked(), untouched);
+    }
+
+    // Pending work is detected by the selected marker's name and existence.
+    // A diagnostic about a missing source must never parse or replay the journal.
+    let (resource, suffix) = if receipt_only {
+        (&receipt, ".receipt")
+    } else {
+        (&target, ".json")
+    };
+    let mut key = Sha256::new();
+    key.update(b"sync-configs-overlay-leaf-v1\0");
+    key.update(resource.file_name().unwrap().as_bytes());
+    let marker = resource.with_file_name(format!(
+        ".sync-configs-overlay-{:x}{suffix}",
+        key.finalize()
+    ));
+    fs::write(&marker, b"opaque synthetic pending marker").unwrap();
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let identity = |path: &Path| {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        (
+            metadata.ino(),
+            metadata.mode(),
+            metadata.uid(),
+            metadata.gid(),
+            metadata.modified().unwrap(),
+        )
+    };
+    let paths = [target.as_path(), receipt.as_path(), marker.as_path()];
+    let bytes_before = tracked();
+    let identities_before = paths.map(identity);
+    let outcomes = modes.map(|flags| {
+        let human = human_run(&sandbox, &manifest, flags);
+        let machine = run(&sandbox, &manifest, flags);
+        assert_eq!(tracked(), bytes_before, "changed files for {flags:?}");
+        assert_eq!(paths.map(identity), identities_before, "{flags:?}");
+        assert!(!sandbox.path().join("missing.json").exists());
+        (human, machine)
+    });
+    assert_eq!(
+        outcomes
+            .each_ref()
+            .map(|(human, machine)| (human.status.code(), machine.status.code())),
+        [(Some(1), Some(1)); 2],
+        "apply and dry-run must both fail in human and JSON modes"
+    );
+    for (human, machine) in outcomes {
+        let text = stdout_of(&human);
+        assert!(text.contains("transaction is pending"), "{text}");
+        assert!(
+            text.contains("restore the source at its original path"),
+            "{text}"
+        );
+        assert!(!text.contains("opaque synthetic pending marker"), "{text}");
+        let report = json_output(&machine);
+        assert_eq!(report["outcome"], "failed");
+        assert_eq!(report["exit_code"], 1);
+    }
+}
+
 #[test]
 fn commented_target_policy_activate_applies_end_to_end() {
     let sandbox = Sandbox::new();

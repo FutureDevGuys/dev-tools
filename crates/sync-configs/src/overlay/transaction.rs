@@ -655,27 +655,66 @@ impl Transaction {
 }
 
 pub(crate) fn ensure_no_pending(target: &Path) -> Result<()> {
-    let target = absolute(target)?;
-    ownership::validate_real_parent_chain(&target, "overlay target")?;
-    let name = target.file_name().context("overlay target has no name")?;
-    let path = target.with_file_name(sibling_name(name, ".json"));
-    match fs::symlink_metadata(path) {
-        Ok(_) => bail!(
+    if target_has_pending(target)? {
+        bail!(
             "overlay has a pending transaction; rerun the original mutating operation to recover"
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).context("inspect pending overlay transaction"),
+        );
     }
+    Ok(())
 }
 
 pub(crate) fn ensure_no_receipt_pending(receipt: &Path) -> Result<()> {
+    if receipt_has_pending(receipt)? {
+        bail!("overlay receipt has a pending transaction; rerun its original mutating operation to recover");
+    }
+    Ok(())
+}
+
+// A missing manifest source is ordinarily a skip. An observable marker is not:
+// the original input must be restored before retrying the same operation.
+pub(crate) fn ensure_no_pending_with_missing_source(
+    target: &Path,
+    managed_id: Option<&str>,
+) -> Result<()> {
+    let pending = if target_has_pending(target)? {
+        true
+    } else if let Some(managed_id) = managed_id {
+        receipt_has_pending(&ownership::receipt_path(managed_id, None)?)?
+    } else {
+        false
+    };
+
+    if pending {
+        bail!("overlay source is absent and a transaction is pending; restore the source at its original path and rerun the original mutating operation to recover");
+    }
+    Ok(())
+}
+
+fn target_has_pending(target: &Path) -> Result<bool> {
+    let target = absolute(target)?;
+    ownership::validate_real_parent_chain(&target, "overlay target")?;
+    let name = target.file_name().context("overlay target has no name")?;
+    marker_exists(
+        &target.with_file_name(sibling_name(name, ".json")),
+        "inspect pending overlay transaction",
+    )
+}
+
+fn receipt_has_pending(receipt: &Path) -> Result<bool> {
     let receipt = absolute(receipt)?;
     ownership::validate_real_parent_chain(&receipt, "overlay receipt")?;
     let name = receipt.file_name().context("overlay receipt has no name")?;
-    match fs::symlink_metadata(receipt.with_file_name(sibling_name(name, ".receipt"))) {
-        Ok(_) => bail!("overlay receipt has a pending transaction; rerun its original mutating operation to recover"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).context("inspect pending overlay receipt reservation"),
+    marker_exists(
+        &receipt.with_file_name(sibling_name(name, ".receipt")),
+        "inspect pending overlay receipt reservation",
+    )
+}
+
+fn marker_exists(path: &Path, error_context: &'static str) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).context(error_context),
     }
 }
 

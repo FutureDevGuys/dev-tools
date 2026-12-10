@@ -877,20 +877,36 @@ fn converge_unprivileged(
     }
 }
 
+fn report_missing_overlay_source(
+    entry: &Entry,
+    report: &mut Report,
+) -> Result<EntryConvergence, AnyError> {
+    #[cfg(any(target_os = "linux", windows))]
+    crate::overlay::transaction::ensure_no_pending_with_missing_source(
+        &entry.target,
+        entry
+            .managed_overlay_id
+            .as_deref()
+            .filter(|_| entry.reconcile_removed_keys),
+    )?;
+
+    report.records.push(Record {
+        status: Status::MissingSource,
+        scope: entry.scope_label(),
+        name: entry.name.clone(),
+        message: "source is absent".to_owned(),
+        output: None,
+    });
+    Ok(EntryConvergence::MissingSource)
+}
+
 fn converge_json_overlay(
     cli: &Cli,
     entry: &Entry,
     report: &mut Report,
 ) -> Result<EntryConvergence, AnyError> {
     if !entry.source.try_exists()? {
-        report.records.push(Record {
-            status: Status::MissingSource,
-            scope: entry.scope_label(),
-            name: entry.name.clone(),
-            message: "source is absent".to_owned(),
-            output: None,
-        });
-        return Ok(EntryConvergence::MissingSource);
+        return report_missing_overlay_source(entry, report);
     }
     let source_permissions_changed = apply_source_permissions(entry, cli.dry_run)?;
     let result = overlay_json_file(
@@ -937,14 +953,7 @@ fn converge_toml_overlay(
     report: &mut Report,
 ) -> Result<EntryConvergence, AnyError> {
     if !entry.source.try_exists()? {
-        report.records.push(Record {
-            status: Status::MissingSource,
-            scope: entry.scope_label(),
-            name: entry.name.clone(),
-            message: "source is absent".to_owned(),
-            output: None,
-        });
-        return Ok(EntryConvergence::MissingSource);
+        return report_missing_overlay_source(entry, report);
     }
     let source_permissions_changed = apply_source_permissions(entry, cli.dry_run)?;
     let options = TomlOverlayOptions {
