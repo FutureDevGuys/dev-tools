@@ -71,7 +71,7 @@ retries = 0
 retry_backoff_secs = 0
 
 [tasks.pipx_upgrade]
-timeout_secs = 180
+timeout_secs = 600
 retries = 0
 retry_backoff_secs = 0
 

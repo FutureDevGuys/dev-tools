@@ -118,6 +118,11 @@ fn config_init_and_strict_validate_are_idempotent_read_surfaces() {
         .assert()
         .success();
     let before = fs::read(&config).unwrap();
+    let generated: toml::Table = std::str::from_utf8(&before).unwrap().parse().unwrap();
+    assert_eq!(
+        generated["tasks"]["pipx_upgrade"]["timeout_secs"].as_integer(),
+        Some(600)
+    );
     command(&home)
         .args(["config", "validate", "--strict", "--path"])
         .arg(&config)
