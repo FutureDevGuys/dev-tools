@@ -135,8 +135,10 @@ catalogs = []
 #
 # Authoring loop for beginners:
 # 1. Copy one example below and adjust the command/args.
-# 2. Run `update-all config validate --strict`.
-# 3. Run `update-all list` to confirm the task is detected.
+# 2. Run `update-all config validate --strict` to check the definitions without
+#    running update commands or detection probes.
+# Validation does not confirm which custom tasks will be detected at runtime.
+# `update-all list` reports detected built-in updaters only.
 #
 # Field notes:
 # - detect_mode: `any_present` checks `detect`; `always` ignores `detect`;
