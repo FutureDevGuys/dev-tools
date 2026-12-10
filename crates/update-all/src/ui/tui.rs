@@ -346,6 +346,16 @@ impl Model {
         );
     }
 
+    fn task_log_banner(&self, dropped: u64) -> Option<Line<'static>> {
+        (dropped > 0).then(|| task_truncation_banner(dropped, self.max_in_memory_lines == 0))
+    }
+
+    fn global_log_banner(&self) -> Option<Line<'static>> {
+        (self.global_logs_dropped > 0).then(|| {
+            global_truncation_banner(self.global_logs_dropped, self.max_in_memory_lines == 0)
+        })
+    }
+
     fn record_display_omission(&mut self, task_id: &str, count: u64) {
         self.global_logs_dropped = self.global_logs_dropped.saturating_add(count);
         if task_id == RUN_LOG_SCOPE {
@@ -1660,8 +1670,7 @@ fn jump_search_match(model: &mut Model, pane: ActivePane, forward: bool, layout:
             model.search_spec_mut(pane).last_match = Some(next);
             if let (Some(task), Some(rect)) = (model.tasks.get(&task_id), layout.task_logs) {
                 let inner = inner_rect(rect);
-                let banner =
-                    (task.logs_dropped > 0).then(|| task_truncation_banner(task.logs_dropped));
+                let banner = model.task_log_banner(task.logs_dropped);
                 model.task_log_from_bottom = log_search_from_bottom(
                     &task.logs,
                     banner.as_ref(),
@@ -1687,8 +1696,7 @@ fn jump_search_match(model: &mut Model, pane: ActivePane, forward: bool, layout:
             let next = pick_next_match(&matches, model.search_spec(pane).last_match, forward);
             model.search_spec_mut(pane).last_match = Some(next);
             if let Some(rect) = layout.global_logs {
-                let banner = (model.global_logs_dropped > 0)
-                    .then(|| global_truncation_banner(model.global_logs_dropped));
+                let banner = model.global_log_banner();
                 model.global_log_from_bottom = log_search_from_bottom(
                     &model.global_logs,
                     banner.as_ref(),
@@ -1759,7 +1767,7 @@ fn log_scroll_limit(model: &Model, pane: ActivePane, layout: &LayoutRects) -> us
             };
             (
                 &task.logs,
-                (task.logs_dropped > 0).then(|| task_truncation_banner(task.logs_dropped)),
+                model.task_log_banner(task.logs_dropped),
                 inner_rect(rect),
                 false,
             )
@@ -1770,8 +1778,7 @@ fn log_scroll_limit(model: &Model, pane: ActivePane, layout: &LayoutRects) -> us
             };
             (
                 &model.global_logs,
-                (model.global_logs_dropped > 0)
-                    .then(|| global_truncation_banner(model.global_logs_dropped)),
+                model.global_log_banner(),
                 inner_rect(rect),
                 true,
             )
@@ -1961,6 +1968,7 @@ fn draw_dashboard(frame: &mut ratatui::Frame<'_>, model: &Model, layout: &Layout
                 model
                     .selected_task_row()
                     .map_or(0, |task| task.logs_dropped),
+                model.max_in_memory_lines == 0,
             ),
             model.active_pane == ActivePane::TaskLogs,
         ));
@@ -1977,7 +1985,11 @@ fn draw_dashboard(frame: &mut ratatui::Frame<'_>, model: &Model, layout: &Layout
             model.wrap_logs,
         );
         let global_widget = Paragraph::new(global_lines).block(pane_block(
-            &log_pane_title("Global Logs", model.global_logs_dropped),
+            &log_pane_title(
+                "Global Logs",
+                model.global_logs_dropped,
+                model.max_in_memory_lines == 0,
+            ),
             model.active_pane == ActivePane::GlobalLogs,
         ));
         frame.render_widget(global_widget, rect);
@@ -2145,11 +2157,16 @@ fn pane_block(base: &str, active: bool) -> Block<'static> {
     block
 }
 
-fn log_pane_title<'a>(label: &'a str, dropped: u64) -> Cow<'a, str> {
+fn log_pane_title<'a>(label: &'a str, dropped: u64, retention_disabled: bool) -> Cow<'a, str> {
     if dropped == 0 {
         Cow::Borrowed(label)
     } else {
-        Cow::Owned(format!("{label}: {dropped} older (m: full log)"))
+        let kind = if retention_disabled {
+            "omitted"
+        } else {
+            "older"
+        };
+        Cow::Owned(format!("{label}: {dropped} {kind} (m: full log)"))
     }
 }
 
@@ -2540,12 +2557,12 @@ fn render_focused_task_logs(model: &Model) -> Vec<Line<'static>> {
     let Some(task) = model.selected_task_row() else {
         return vec![Line::from("No task selected.")];
     };
-    if task.logs.is_empty() {
+    if task.logs.is_empty() && (model.max_in_memory_lines != 0 || task.logs_dropped == 0) {
         return vec![Line::from("No logs yet.")];
     }
     let mut lines = Vec::new();
-    if task.logs_dropped > 0 {
-        lines.push(task_truncation_banner(task.logs_dropped));
+    if let Some(banner) = model.task_log_banner(task.logs_dropped) {
+        lines.push(banner);
     }
     let mut report_state = ReportHighlightState::None;
     let records = task.logs.iter().cloned().collect::<Vec<_>>();
@@ -2579,11 +2596,11 @@ fn render_focused_task_logs_viewport(
     let Some(task) = model.selected_task_row() else {
         return vec![Line::from("No task selected.")];
     };
-    if task.logs.is_empty() {
+    if task.logs.is_empty() && (model.max_in_memory_lines != 0 || task.logs_dropped == 0) {
         return vec![Line::from("No logs yet.")];
     }
     let records = task.logs.iter().cloned().collect::<Vec<_>>();
-    let banner = (task.logs_dropped > 0).then(|| task_truncation_banner(task.logs_dropped));
+    let banner = model.task_log_banner(task.logs_dropped);
     let Some(slice) = log_viewport_slice(
         &records,
         banner.as_ref(),
@@ -2628,12 +2645,14 @@ fn render_focused_task_logs_viewport(
 }
 
 fn render_global_logs(model: &Model) -> Vec<Line<'static>> {
-    if model.global_logs.is_empty() {
+    if model.global_logs.is_empty()
+        && (model.max_in_memory_lines != 0 || model.global_logs_dropped == 0)
+    {
         return vec![Line::from("No logs yet.")];
     }
     let mut lines = Vec::new();
-    if model.global_logs_dropped > 0 {
-        lines.push(global_truncation_banner(model.global_logs_dropped));
+    if let Some(banner) = model.global_log_banner() {
+        lines.push(banner);
     }
     let mut report_states: BTreeMap<String, ReportHighlightState> = BTreeMap::new();
     let records = model.global_logs.iter().cloned().collect::<Vec<_>>();
@@ -2671,12 +2690,13 @@ fn render_global_logs_viewport(
     height: usize,
     wrap: bool,
 ) -> Vec<Line<'static>> {
-    if model.global_logs.is_empty() {
+    if model.global_logs.is_empty()
+        && (model.max_in_memory_lines != 0 || model.global_logs_dropped == 0)
+    {
         return vec![Line::from("No logs yet.")];
     }
     let records = model.global_logs.iter().cloned().collect::<Vec<_>>();
-    let banner = (model.global_logs_dropped > 0)
-        .then(|| global_truncation_banner(model.global_logs_dropped));
+    let banner = model.global_log_banner();
     let Some(slice) = log_viewport_slice(
         &records,
         banner.as_ref(),
@@ -2897,24 +2917,34 @@ fn render_log_record_line(
     Line::from(spans)
 }
 
-fn task_truncation_banner(dropped: u64) -> Line<'static> {
+fn task_truncation_banner(dropped: u64, retention_disabled: bool) -> Line<'static> {
+    let summary = if retention_disabled {
+        format!("omitted {dropped} lines in this task")
+    } else {
+        format!("dropped {dropped} older lines in this task")
+    };
     Line::from(vec![
         Span::styled("[META] ", Style::default().fg(Color::DarkGray)),
         Span::styled(
             format!(
-                "[TRUNCATED] dropped {dropped} older lines in this task (press m for full task log; raise logging.max_in_memory_lines to retain more here)"
+                "[TRUNCATED] {summary} (press m for full task log; raise logging.max_in_memory_lines to retain more here)"
             ),
             Style::default().fg(Color::Yellow),
         ),
     ])
 }
 
-fn global_truncation_banner(dropped: u64) -> Line<'static> {
+fn global_truncation_banner(dropped: u64, retention_disabled: bool) -> Line<'static> {
+    let summary = if retention_disabled {
+        format!("omitted {dropped} global lines")
+    } else {
+        format!("dropped {dropped} older global lines")
+    };
     Line::from(vec![
         Span::styled("[META] ", Style::default().fg(Color::DarkGray)),
         Span::styled(
             format!(
-                "[TRUNCATED] dropped {dropped} older global lines (press m for full run log; raise logging.max_in_memory_lines to retain more here)"
+                "[TRUNCATED] {summary} (press m for full run log; raise logging.max_in_memory_lines to retain more here)"
             ),
             Style::default().fg(Color::Yellow),
         ),
@@ -4269,6 +4299,10 @@ fn push_or_coalesce_log(
     max_in_memory_lines: usize,
     rec: LogRecord,
 ) {
+    if max_in_memory_lines == 0 {
+        *dropped_count = dropped_count.saturating_add(1);
+        return;
+    }
     if should_coalesce_progress_record(logs.back(), &rec) {
         let _ = logs.pop_back();
         logs.push_back(rec);
