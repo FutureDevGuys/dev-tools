@@ -415,6 +415,44 @@ fn discovered_catalog_nonregular_filtering_and_symlink_rejection_are_preserved()
 }
 
 #[test]
+fn relative_config_does_not_load_its_explicitly_listed_catalog_twice() {
+    let fixture = Fixture::new("explicit-catalog-alias");
+    let absolute_config = fixture.main_path();
+    let relative_config = absolute_config.strip_prefix(&fixture.root).unwrap();
+    let catalog = absolute_config
+        .parent()
+        .unwrap()
+        .join("catalog.d/local/shared.toml");
+    let task = "[tasks.\"local/fixture\"]\nlabel=\"Synthetic catalog task\"\ncommand=\"unavailable-fixture-provider\"\n";
+    fixture.write(&catalog, task);
+    fixture.with_catalog(&catalog);
+
+    let validate = |config: &Path| {
+        let mut command = fixture.command(true);
+        command
+            .current_dir(&fixture.root)
+            .args(["--strict", "--path"])
+            .arg(config);
+        command
+    };
+    fixture.succeed(validate(&absolute_config), true);
+    fixture.succeed(validate(relative_config), true);
+
+    let spelled_catalog = fixture
+        .root
+        .join("cwd/..")
+        .join(catalog.strip_prefix(&fixture.root).unwrap());
+    fixture.with_catalog(&spelled_catalog);
+    fixture.succeed(validate(relative_config), true);
+
+    fixture.write(&catalog.with_file_name("another.toml"), task);
+    fixture.reject(
+        validate(relative_config),
+        "duplicate updater task id 'local/fixture'",
+    );
+}
+
+#[test]
 fn relative_catalog_paths_and_native_main_paths_remain_literal() {
     for validate in [false, true] {
         let fixture = Fixture::new("literal-catalog");
