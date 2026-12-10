@@ -80,7 +80,10 @@ and `depends_on_selected` require healthy predecessors. `after` and
 `after_selected` wait only for terminal outcomes, so a final reconciliation task
 can still run after an earlier failure. The corresponding `*_exclude` fields
 remove exact task IDs only from generated selected-task relationships; explicit
-relationships remain authoritative. Unknown IDs and cycles fail validation.
+relationships remain authoritative. Config validation rejects unknown references
+and checks explicit relationships for cycles in the default catalog cohort for
+each supported OS, before detection and without running adapters. Planning also
+checks the actual selected graph, including generated relationships.
 
 In the unreleased runner correction, a command's configured timeout covers its
 direct-child wait and owned output/input settlement. A child that exits while a

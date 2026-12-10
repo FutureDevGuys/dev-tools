@@ -49,7 +49,8 @@ use recovery::{
 };
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9161,6 +9162,107 @@ fn builtin_to_task_spec(detected: BuiltinTask, windows_bridge: bool) -> TaskSpec
     }
 }
 
+pub(crate) fn validate_catalog_task_order(
+    custom_tasks: &BTreeMap<String, UpdaterTaskConfig>,
+    run_all_detected: bool,
+    include: &BTreeSet<String>,
+    exclude: &BTreeSet<String>,
+) -> Result<()> {
+    struct CatalogTask<'a> {
+        id: &'a str,
+        category: &'a str,
+        os: &'a [String],
+        predecessors: [&'a [String]; 2],
+        requires_selected_any: &'a [String],
+    }
+
+    let builtin_tasks = crate::updaters::builtin_catalog()?;
+    let candidates = builtin_tasks
+        .iter()
+        .filter(|task| task.enabled_by_default)
+        .map(|task| CatalogTask {
+            id: &task.id,
+            category: &task.category,
+            os: &task.os,
+            predecessors: [&task.depends_on, &task.after],
+            requires_selected_any: &task.requires_selected_any,
+        })
+        .chain(
+            custom_tasks
+                .values()
+                .filter(|task| task.enabled)
+                .map(|task| CatalogTask {
+                    id: &task.id,
+                    category: &task.category,
+                    os: &task.os,
+                    predecessors: [&task.depends_on, &task.after],
+                    requires_selected_any: &task.requires_selected_any,
+                }),
+        )
+        .filter(|task| {
+            (run_all_detected || include.contains(task.id) || include.contains(task.category))
+                && !exclude.contains(task.id)
+                && !exclude.contains(task.category)
+        })
+        .collect::<Vec<_>>();
+
+    // Check explicit edges over each possible file-default cohort. Detection,
+    // command-candidate probes, and generated selected-task edges belong to planning.
+    let no_cli_selection = BTreeSet::new();
+    for host_os in [HostOs::Linux, HostOs::Macos, HostOs::Windows] {
+        let mut selected = candidates
+            .iter()
+            .filter(|task| task.os.iter().any(|name| host_os.matches_name(name)))
+            .collect::<Vec<_>>();
+        let mut required_selected_any = BTreeMap::new();
+        for task in &selected {
+            record_required_selected_any(
+                &mut required_selected_any,
+                task.id,
+                task.requires_selected_any,
+            );
+        }
+        prune_without_required_selected_any(
+            &mut selected,
+            |task| (task.id, task.category),
+            &required_selected_any,
+            &no_cli_selection,
+            include,
+        );
+        let selected_ids = selected.iter().map(|task| task.id.to_string()).collect();
+        let selected_categories = selected
+            .iter()
+            .map(|task| (task.id.to_string(), task.category.to_string()))
+            .collect();
+        let graph = selected
+            .iter()
+            .map(|task| {
+                let dependencies = task
+                    .predecessors
+                    .iter()
+                    .flat_map(|selectors| {
+                        expand_selected_dependency_selectors(
+                            selectors,
+                            &selected_ids,
+                            &selected_categories,
+                            task.id,
+                        )
+                    })
+                    .collect::<BTreeSet<_>>();
+                (task.id, dependencies)
+            })
+            .collect::<Vec<_>>();
+        order_task_ids(
+            graph
+                .iter()
+                .map(|(id, deps)| (*id, deps.iter().map(String::as_str))),
+            |id| id,
+        )
+        .with_context(|| format!("validate updater catalog ordering for {}", host_os.as_str()))?;
+    }
+    Ok(())
+}
+
 fn build_task_specs(
     flags: &Sections,
     host_os: &HostOs,
@@ -9343,8 +9445,9 @@ fn build_task_specs(
         specs.retain(|spec| spec_selected_by_selectors(spec, &only_requested));
     }
 
-    prune_specs_without_required_selected_any(
+    prune_without_required_selected_any(
         &mut specs,
+        |spec| (spec.id.as_str(), spec.category.as_str()),
         &required_selected_any_by_id,
         &only_requested,
         &include_requested,
@@ -9461,22 +9564,29 @@ fn spec_selected_by_selectors(spec: &TaskSpec, selectors: &BTreeSet<String>) -> 
     selectors.contains(&spec.id) || selectors.contains(&spec.category)
 }
 
-fn prune_specs_without_required_selected_any(
-    specs: &mut Vec<TaskSpec>,
+fn prune_without_required_selected_any<T>(
+    tasks: &mut Vec<T>,
+    identity: impl Fn(&T) -> (&str, &str),
     required_selected_any_by_id: &BTreeMap<String, BTreeSet<String>>,
     only_requested: &BTreeSet<String>,
     include_requested: &BTreeSet<String>,
 ) {
     loop {
-        let selected_ids: BTreeSet<String> = specs.iter().map(|spec| spec.id.clone()).collect();
-        let selected_categories: BTreeSet<String> =
-            specs.iter().map(|spec| spec.category.clone()).collect();
-        let before = specs.len();
-        specs.retain(|spec| {
-            let Some(required) = required_selected_any_by_id.get(&spec.id) else {
+        let selected_ids: BTreeSet<String> = tasks
+            .iter()
+            .map(|task| identity(task).0.to_string())
+            .collect();
+        let selected_categories: BTreeSet<String> = tasks
+            .iter()
+            .map(|task| identity(task).1.to_string())
+            .collect();
+        let before = tasks.len();
+        tasks.retain(|task| {
+            let (id, _) = identity(task);
+            let Some(required) = required_selected_any_by_id.get(id) else {
                 return true;
             };
-            if spec_explicitly_selected(spec, only_requested, include_requested) {
+            if only_requested.contains(id) || include_requested.contains(id) {
                 return true;
             }
             required.iter().any(|selector| {
@@ -9484,18 +9594,10 @@ fn prune_specs_without_required_selected_any(
                     || selected_categories.contains(selector.as_str())
             })
         });
-        if specs.len() == before {
+        if tasks.len() == before {
             return;
         }
     }
-}
-
-fn spec_explicitly_selected(
-    spec: &TaskSpec,
-    only_requested: &BTreeSet<String>,
-    include_requested: &BTreeSet<String>,
-) -> bool {
-    only_requested.contains(spec.id.as_str()) || include_requested.contains(spec.id.as_str())
 }
 
 fn expand_selected_dependency_selectors(
@@ -9549,59 +9651,66 @@ fn order_task_specs(specs: Vec<TaskSpec>) -> Result<Vec<TaskSpec>> {
         .into_iter()
         .map(|spec| (spec.id.clone(), spec))
         .collect();
-    let all_specs = spec_by_id.clone();
-    let mut remaining_deps: HashMap<String, usize> = HashMap::new();
-    let mut reverse_deps: HashMap<String, Vec<String>> = HashMap::new();
+    let ordered = order_task_ids(
+        spec_by_id.values().map(|spec| {
+            (
+                spec.id.as_str(),
+                spec.depends_on
+                    .iter()
+                    .map(|dependency| dependency_task_id(dependency)),
+            )
+        }),
+        |id| task_order_key(id, &spec_by_id),
+    )?;
+    Ok(ordered
+        .into_iter()
+        .map(|id| spec_by_id[id].clone())
+        .collect())
+}
 
-    for spec in spec_by_id.values() {
-        remaining_deps.insert(spec.id.clone(), spec.depends_on.len());
-        for dep in &spec.depends_on {
-            reverse_deps
-                .entry(dependency_task_id(dep).to_string())
-                .or_default()
-                .push(spec.id.clone());
+fn order_task_ids<'a, D, K>(
+    graph: impl IntoIterator<Item = (&'a str, D)>,
+    order_key: impl Fn(&'a str) -> K,
+) -> Result<Vec<&'a str>>
+where
+    D: IntoIterator<Item = &'a str>,
+    K: Ord,
+{
+    let mut remaining_deps = HashMap::new();
+    let mut reverse_deps: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut available = BinaryHeap::new();
+    for (id, dependencies) in graph {
+        let mut count = 0;
+        for dependency in dependencies {
+            reverse_deps.entry(dependency).or_default().push(id);
+            count += 1;
+        }
+        if count == 0 {
+            available.push(Reverse((order_key(id), id)));
+        } else {
+            remaining_deps.insert(id, count);
         }
     }
 
-    let mut available: Vec<String> = spec_by_id
-        .values()
-        .filter(|spec| spec.depends_on.is_empty())
-        .map(|spec| spec.id.clone())
-        .collect();
-    let mut pending = spec_by_id;
     let mut ordered = Vec::new();
-
-    while !available.is_empty() {
-        let Some(next_idx) = available
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, id)| task_order_key(id, &all_specs, &pending))
-            .map(|(idx, _)| idx)
-        else {
-            break;
-        };
-        let next_id = available.swap_remove(next_idx);
-        let Some(spec) = pending.remove(&next_id) else {
-            continue;
-        };
-
-        if let Some(children) = reverse_deps.get(&next_id) {
-            for child_id in children {
-                if let Some(dep_count) = remaining_deps.get_mut(child_id) {
-                    *dep_count = dep_count.saturating_sub(1);
-                    if *dep_count == 0 && pending.contains_key(child_id) {
-                        available.push(child_id.clone());
+    while let Some(Reverse((_, id))) = available.pop() {
+        if let Some(children) = reverse_deps.get(id) {
+            for &child in children {
+                if let Some(count) = remaining_deps.get_mut(child) {
+                    *count -= 1;
+                    if *count == 0 {
+                        remaining_deps.remove(child);
+                        available.push(Reverse((order_key(child), child)));
                     }
                 }
             }
         }
-
-        ordered.push(spec);
+        ordered.push(id);
     }
 
-    if !pending.is_empty() {
-        let mut ids: Vec<String> = pending.keys().cloned().collect();
-        ids.sort();
+    if !remaining_deps.is_empty() {
+        let mut ids = remaining_deps.into_keys().collect::<Vec<_>>();
+        ids.sort_unstable();
         bail!("task dependency cycle detected: {}", ids.join(","));
     }
 
@@ -9611,7 +9720,6 @@ fn order_task_specs(specs: Vec<TaskSpec>) -> Result<Vec<TaskSpec>> {
 fn task_order_key(
     id: &str,
     all_specs: &HashMap<String, TaskSpec>,
-    pending_specs: &HashMap<String, TaskSpec>,
 ) -> (u8, u16, String, usize, String, String) {
     let Some(spec) = all_specs.get(id) else {
         return (
@@ -9629,10 +9737,7 @@ fn task_order_key(
         task_category_rank(&root_spec.category),
         task_system_order_rank(&spec.id),
         root_spec.label.to_ascii_lowercase(),
-        pending_specs
-            .get(id)
-            .map(|task| task.depends_on.len())
-            .unwrap_or(spec.depends_on.len()),
+        spec.depends_on.len(),
         spec.label.to_ascii_lowercase(),
         spec.id.clone(),
     )
