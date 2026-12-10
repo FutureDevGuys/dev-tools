@@ -39,7 +39,7 @@ use crate::util::process::{
     run_capture_streaming_controlled_stdin_tty_capture_guarded, run_capture_streaming_foreground,
     run_capture_streaming_stdin_tty_capture, run_capture_streaming_stdin_tty_capture_guarded,
     terminate_process, terminate_process_group, which, CaptureGuard, CaptureGuardReason,
-    ProcessExitError, StreamKind,
+    ProcessExitError, ProcessTimeoutError, StreamKind,
 };
 use anyhow::{bail, Context, Result};
 use is_terminal::IsTerminal;
@@ -1511,16 +1511,7 @@ impl SyncContext {
         let mut capture_this_run = capture_foreground_output;
 
         loop {
-            self.ensure_run_evidence_healthy()?;
-            // A request admitted during retry backoff must not launch new work.
-            if cancel::is_cancel_requested()
-                || self
-                    .runtime_control
-                    .as_ref()
-                    .is_some_and(|runtime| runtime.should_cancel(task_id))
-            {
-                return Err(anyhow::anyhow!(crate::Cancelled));
-            }
+            self.check_command_admission(task_id)?;
             let args_for_run = args.clone();
             let task = task_id.to_string();
             let cb = self.build_stream_callback(
@@ -1837,11 +1828,34 @@ impl SyncContext {
                             format_retry_delay(backoff)
                         ),
                     );
-                    if !backoff.is_zero() {
-                        thread::sleep(backoff);
-                    }
+                    self.wait_for_command_retry(task_id, backoff)?;
                 }
             }
+        }
+    }
+
+    fn check_command_admission(&self, task_id: &str) -> Result<()> {
+        self.ensure_run_evidence_healthy()?;
+        if cancel::is_cancel_requested()
+            || self
+                .runtime_control
+                .as_ref()
+                .is_some_and(|runtime| runtime.should_cancel(task_id))
+        {
+            return Err(anyhow::anyhow!(crate::Cancelled));
+        }
+        Ok(())
+    }
+
+    fn wait_for_command_retry(&self, task_id: &str, delay: Duration) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            self.check_command_admission(task_id)?;
+            let remaining = delay.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            thread::sleep(remaining.min(Duration::from_millis(50)));
         }
     }
 
@@ -4058,14 +4072,7 @@ fn run_command_task_inner(
             };
             if process_timed_out(&e) {
                 *runner_timed_out = true;
-                let detail = format_package_manager_timeout_failure(
-                    spec,
-                    &cmd,
-                    &policy,
-                    ctx.run_log.as_ref().map(Arc::as_ref),
-                    &e.to_string(),
-                )
-                .unwrap_or_else(|| format!("{} (see task log for partial output)", e));
+                let detail = build_command_attempt_failure_detail(spec, &cmd, &program, &e);
                 return Ok(failed_command_result_with_report_sections(
                     spec.label.clone(),
                     detail,
@@ -4168,12 +4175,7 @@ fn run_command_task_inner(
                         };
                         return Ok(failed_command_result_with_report_sections(
                             spec.label.clone(),
-                            build_command_failure_detail(
-                                spec,
-                                &cmd,
-                                &program,
-                                &command_error_summary(&retry_err),
-                            ),
+                            build_command_attempt_failure_detail(spec, &cmd, &program, &retry_err),
                             &cmd,
                             &retry_text,
                             Some(&before_report_output),
@@ -4243,21 +4245,6 @@ fn run_command_task_inner(
                             .to_string(),
                     );
                 }
-                if let Some(detail) = format_package_manager_timeout_failure(
-                    spec,
-                    &cmd,
-                    &policy,
-                    ctx.run_log.as_ref().map(Arc::as_ref),
-                    &err_text,
-                ) {
-                    return Ok(failed_command_result_with_report_sections(
-                        spec.label.clone(),
-                        detail,
-                        &cmd,
-                        &err_text,
-                        Some(&before_report_output),
-                    ));
-                }
                 if let Some(plan) = recovery_plan {
                     if plan.actions.contains(&RecoveryAction::DiagnoseOnly) {
                         let mut result = TaskResult::failed(
@@ -4303,7 +4290,7 @@ fn run_command_task_inner(
                             format_retry_delay(retry_delay)
                         ),
                     );
-                    thread::sleep(retry_delay);
+                    ctx.wait_for_command_retry(&spec.id, retry_delay)?;
                     match ctx.run_command_with_policy(
                         &spec.id,
                         &program,
@@ -4334,11 +4321,8 @@ fn run_command_task_inner(
                             };
                             return Ok(failed_command_result_with_report_sections(
                                 spec.label.clone(),
-                                build_command_failure_detail(
-                                    spec,
-                                    &cmd,
-                                    &program,
-                                    &command_error_summary(&retry_err),
+                                build_command_attempt_failure_detail(
+                                    spec, &cmd, &program, &retry_err,
                                 ),
                                 &cmd,
                                 &retry_text,
@@ -5197,16 +5181,16 @@ fn run_command_pre_commands(
                 if class == RuntimeFailureClass::ElevationDenied {
                     return Ok(PreCommandOutcome::Stop(elevation_denied_result(spec)));
                 }
+                let cause = build_command_attempt_failure_detail(spec, &pre_cmd, &program, &err);
+                let detail = format!(
+                    "pre-command failed before primary updater: {}; {cause}",
+                    format_command_for_log(&pre_cmd.program, &pre_cmd.args)
+                );
                 let report_input = join_command_outputs(&combined_output, &err_text);
                 return Ok(PreCommandOutcome::Stop(
                     failed_command_result_with_report_sections(
                         spec.label.clone(),
-                        build_pre_command_failure_detail(
-                            spec,
-                            &pre_cmd,
-                            &program,
-                            &command_error_summary(&err),
-                        ),
+                        detail,
                         cmd,
                         &report_input,
                         None,
@@ -5246,19 +5230,6 @@ fn command_task_for_pre_command(cmd: &CommandTask, pre_command: &CommandPreComma
         external_manager_skip: false,
         result_protocol: None,
     }
-}
-
-fn build_pre_command_failure_detail(
-    spec: &TaskSpec,
-    cmd: &CommandTask,
-    program: &str,
-    err_text: &str,
-) -> String {
-    format!(
-        "pre-command failed before primary updater: {}; {}",
-        format_command_for_log(&cmd.program, &cmd.args),
-        build_command_failure_detail(spec, cmd, program, err_text)
-    )
 }
 
 fn join_command_outputs(existing: &str, next: &str) -> String {
@@ -6323,6 +6294,26 @@ fn build_command_failure_detail(
     format_command_failure_detail(cmd, program, err_text, None)
 }
 
+fn build_command_attempt_failure_detail(
+    spec: &TaskSpec,
+    cmd: &CommandTask,
+    program: &str,
+    error: &anyhow::Error,
+) -> String {
+    if let Some(timeout) = error.downcast_ref::<ProcessTimeoutError>() {
+        let wrapped_command = if timeout.program == cmd.program {
+            String::new()
+        } else {
+            format!(" while executing {}", cmd.program)
+        };
+        return format!(
+            "command failed: {timeout}{wrapped_command} (task policy `{}`; see task log for partial output)",
+            cmd.policy_key
+        );
+    }
+    build_command_failure_detail(spec, cmd, program, &command_error_summary(error))
+}
+
 fn build_final_command_failure_detail(
     cmd: &CommandTask,
     program: &str,
@@ -7102,10 +7093,6 @@ fn package_manager_kind_for_command(
 
 fn command_uses_yay_helper(cmd: &CommandTask) -> bool {
     command_display_name(&cmd.program).eq_ignore_ascii_case("yay")
-}
-
-fn command_reports_aur_helper(cmd: &CommandTask) -> bool {
-    matches!(cmd.report_parser, Some(BuiltinReportParser::Yay)) || command_uses_yay_helper(cmd)
 }
 
 fn package_manager_kind_from_report_parser(
@@ -11849,37 +11836,6 @@ fn format_package_manager_failure(err_text: &str) -> Option<String> {
     }
 
     None
-}
-
-fn format_package_manager_timeout_failure(
-    spec: &TaskSpec,
-    cmd: &CommandTask,
-    policy: &TaskPolicy,
-    run_log: Option<&RunLogSink>,
-    err_text: &str,
-) -> Option<String> {
-    if !command_reports_aur_helper(cmd) || !is_command_timeout_error(err_text) {
-        return None;
-    }
-
-    let task_log = run_log
-        .map(|log| {
-            log.run_dir()
-                .join(format!("task-{}.log", task_file_stem(&spec.id)))
-                .display()
-                .to_string()
-        })
-        .unwrap_or_else(|| "the per-task log".to_string());
-
-    Some(format!(
-        "command failed: AUR update timed out after {}s using task policy `{}`; review {task_log} for the package-level cause. Original error: {err_text}",
-        policy.timeout.as_secs(),
-        cmd.policy_key
-    ))
-}
-
-fn is_command_timeout_error(err_text: &str) -> bool {
-    err_text.starts_with("timeout running ")
 }
 
 fn is_pacman_conflicting_files_error(input: &str) -> bool {

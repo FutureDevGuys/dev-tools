@@ -241,13 +241,18 @@ impl std::error::Error for ProcessExitError {}
 #[derive(Debug)]
 pub struct ProcessTimeoutError {
     pub program: String,
+    pub timeout: Option<Duration>,
     pub output: Option<String>,
     pub stderr: Option<String>,
 }
 
 impl std::fmt::Display for ProcessTimeoutError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "timeout running {}", self.program)
+        write!(f, "timeout running {}", self.program)?;
+        if let Some(timeout) = self.timeout {
+            write!(f, " after {timeout:?}")?;
+        }
+        Ok(())
     }
 }
 
@@ -1108,6 +1113,7 @@ where
             let (output, stderr) = output.failure_output();
             return Err(anyhow!(ProcessTimeoutError {
                 program: program.to_string(),
+                timeout,
                 output,
                 stderr,
             }));
@@ -1287,6 +1293,7 @@ where
         Err(WaitOutcome::TimedOut) => {
             return Err(anyhow!(ProcessTimeoutError {
                 program: program.to_string(),
+                timeout,
                 output: (!out.trim().is_empty()).then(|| out.trim().to_string()),
                 stderr: None, // A PTY deliberately merges both native channels.
             }));

@@ -15,6 +15,8 @@ selection preserves ordinary discovery. Explicit inputs must be regular files
 (including symlinks to regular files); relative and literal whitespace paths
 remain supported. This does not change configuration-file creation commands.
 
+Command timeouts report the configured duration and task policy. Pipx's default is 600 seconds to allow time for work such as rebuilding an interrupted environment. Set `[tasks.pipx_upgrade].timeout_secs` for a different budget, or use `UPDATE_ALL_PIPX_UPGRADE_TIMEOUT_SECS` as a fallback when the configuration does not specify that task policy. A runner timeout stops the current attempt and requires an explicit rerun.
+
 ## Blocked or deferred updates
 
 Task runs return 0 for clean completion or intentional exclusions, 1 for an

@@ -14,7 +14,7 @@ Ordinary command tasks converted typed cancellation into failure text before the
 
 ## Decision
 
-Normal task and cancel-all controls publish cancellation requests. A request pending before a command attempt prevents that attempt from spawning, including after retry backoff. The execution owner observes the request, terminates and reaps its owned child or process group through the existing cleanup path, and returns typed cancellation. If an exit is already observable when cancellation is checked, preserve that status instead. Never infer cancellation solely from diagnostic wording, a nonzero status, or a later request flag.
+Normal task and cancel-all controls publish cancellation requests. A request pending before a command attempt prevents that attempt from spawning, including during retry backoff. Both configured command retries and automatic lock-contention retries observe cancellation while waiting. The execution owner observes the request, terminates and reaps its owned child or process group through the existing cleanup path, and returns typed cancellation. If an exit is already observable when cancellation is checked, preserve that status instead. Never infer cancellation solely from diagnostic wording, a nonzero status, or a later request flag.
 
 The primary command, pre-command, sudo-refresh execution retry and transient lock/busy execution retry preserve typed cancellation before failure formatting and recovery selection. The scheduler retains its existing mapping to canceled task state. Cancel-all or a global cancellation selects run exit code 3; cancel-one preserves the existing overall run-exit rules. Completed sibling successes and genuine failures retain their outcomes.
 
@@ -39,6 +39,8 @@ Treating every nonzero exit after a request as canceled can hide genuine failure
 Normal cancellation can take the existing wait polling interval to reach the execution owner. This does not redesign optional report-probe cancellation, authentication error caching, package-specific recovery, or transcript replay failure precedence. It does not add authority to terminate descendants outside an owned process group. Native non-Linux process and terminal acceptance remains separate.
 
 ## Verification
+
+- `cancel_during_retry_backoff_settles_without_replaying_the_provider`
 
 - `command_task_preserves_typed_cancellation_from_primary_and_pre_command`
 - `command_task_does_not_infer_cancellation_from_failure_text`
