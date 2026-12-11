@@ -1,9 +1,11 @@
 //! The privilege component of the existing full setup generation. No separate
 //! installer, approval record, credential store or restoration journal is used.
 use super::*;
+mod alias;
 pub(super) mod maintenance;
 use crate::deployment::SetupPurpose;
 use crate::privilege::grants::assets;
+use alias::{Alias, Link};
 use dev_tools_installation::ArtifactIdentity;
 
 mod native;
@@ -11,7 +13,7 @@ mod native;
 mod native_acceptance;
 
 const LIBRARY: &str = "/usr/local/lib/dev-auth/privilege/dev-auth-sudo.so";
-const UNIT: &str = "dev-auth-grants.service";
+const UNIT: &str = crate::privilege::grants::COORDINATOR_UNIT;
 const SERVICE: &str = "/etc/systemd/system/dev-auth-grants.service";
 const ACTION: &str = "/usr/share/polkit-1/actions/org.futuredevguys.dev-auth.privilege.policy";
 const SUDO_CONF: &str = "/etc/sudo.conf";
@@ -28,6 +30,7 @@ pub(super) fn paths() -> Vec<(String, String, PathBuf)> {
         ("grant_action", ACTION),
         ("grant_sudo_conf", SUDO_CONF),
         ("grant_sudoers", SUDOERS),
+        ("grant_sudo_rs", alias::SUDO_RS),
     ]
     .into_iter()
     .map(|(kind, path)| (kind.into(), "system".into(), path.into()))
@@ -64,16 +67,14 @@ fn payload_with_library(
     }
     let executable = installation
         .paths
-        .data_root
-        .join("versions")
-        .join(&installation.request.version)
-        .join("dev-auth");
+        .versioned_binary(&installation.request.version);
     Ok(BTreeMap::from([
         ("library".into(), identity(library)),
         ("service".into(), identity(assets::SERVICE.as_bytes())),
         ("action".into(), identity(assets::POLKIT.as_bytes())),
         ("sudoers".into(), identity(assets::SUDOERS.as_bytes())),
         ("bridge".into(), identity(&bridge_lines(&executable)?)),
+        ("sudo_rs".into(), alias::target_identity(&executable)),
     ]))
 }
 
@@ -221,7 +222,9 @@ fn policy(bytes: &[u8]) -> Result<crate::privilege::grants::policy::Policy> {
     policy
         .validate()
         .map_err(|_| anyhow::anyhow!("invalid privilege policy authority"))?;
-    if policy.sudo_program != std::ffi::OsStr::new("/usr/bin/sudo") {
+    if policy.sudo_program
+        != std::ffi::OsStr::new(crate::privilege::grants::policy::QUALIFIED_SUDO_PROGRAM)
+    {
         bail!("privilege setup requires the qualified native /usr/bin/sudo integration");
     }
     Ok(policy)
@@ -245,7 +248,7 @@ fn retained(plan: &SetupPlanV3) -> Result<RetainedSetupGeneration> {
     Ok(generation)
 }
 
-fn prior<'a>(
+fn retained_object<'a>(
     generation: &'a RetainedSetupGeneration,
     kind: &str,
 ) -> Result<&'a RetainedSetupObject> {
@@ -269,6 +272,14 @@ fn prior<'a>(
     if objects.next().is_some() {
         bail!("retained privilege object is ambiguous");
     }
+    Ok(object)
+}
+
+fn prior<'a>(
+    generation: &'a RetainedSetupGeneration,
+    kind: &str,
+) -> Result<&'a RetainedSetupObject> {
+    let object = retained_object(generation, kind)?;
     match (&object.current.identity, &object.bytes) {
         (None, None) => {}
         (Some(meta), Some(bytes))
@@ -743,6 +754,9 @@ pub(super) fn verify(plan: &SetupPlanV3, documents: &[RetainedCandidateDocument]
             bail!("privilege component does not satisfy its approved file identity");
         }
     }
+    if Alias::system().observe()? != alias::desired(plan) {
+        bail!("privilege component does not satisfy its approved sudo-rs launcher");
+    }
     let state = native::observe()?;
     if plan.intent.activation == Activation::Transparent {
         if !state.loaded || state.stopped || !state.enabled {
@@ -786,6 +800,19 @@ fn validate_existing_component(
         let Some(meta) = &entry.identity else {
             continue;
         };
+        if entry.kind == "grant_sudo_rs" {
+            let recorded = alias::recorded(previous.as_ref());
+            let executable = installation
+                .paths
+                .versioned_binary(&installation.request.version);
+            if !alias::owned(meta, &executable, &recorded) {
+                bail!(
+                    "refusing to replace an unowned launcher: {}",
+                    entry.path.display()
+                );
+            }
+            continue;
+        }
         if meta.object_type != "file"
             || meta.owner_uid != 0
             || meta.link_count != 1
@@ -1030,6 +1057,10 @@ pub(super) fn apply_component(
         .iter()
         .map(|file| FileChange::new(file, prior(&generation, file.kind)?))
         .collect::<Result<Vec<_>>>()?;
+    let launcher = Alias::system();
+    let (before_launcher, desired_launcher) = (alias::before(&generation)?, alias::desired(plan));
+    let current_launcher = launcher.observe()?;
+    alias::require_known(&current_launcher, &before_launcher, &desired_launcher)?;
     if !native::observe()?.stopped {
         bail!("privilege files require a stopped coordinator");
     }
@@ -1047,6 +1078,8 @@ pub(super) fn apply_component(
         change.apply()?;
         actions.push(format!("install_{}", change.file.kind));
     }
+    launcher.publish(&current_launcher, &desired_launcher)?;
+    actions.push("install_grant_sudo_rs".into());
     drop(changes);
     native::reload()?;
     if plan.intent.activation == Activation::Transparent {
@@ -1065,6 +1098,9 @@ pub(super) fn fingerprint(plan: &SetupPlanV3) -> Result<String> {
         let value = match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
+            Ok(meta) if meta.file_type().is_symlink() && path == Path::new(alias::SUDO_RS) => {
+                Some((0o777, alias::target_identity(&fs::read_link(&path)?)))
+            }
             Ok(meta) => {
                 if !meta.is_file() || meta.file_type().is_symlink() {
                     bail!("privilege state contains an unsupported object");
@@ -1092,7 +1128,16 @@ pub(super) fn restore(generation: &RetainedSetupGeneration) -> Result<bool> {
         .iter()
         .map(|file| FileChange::new(file, prior(generation, file.kind)?))
         .collect::<Result<Vec<_>>>()?;
+    let launcher = Alias::system();
+    let before_launcher = alias::before(generation)?;
+    let current_launcher = launcher.observe()?;
+    alias::require_known_or_absent(
+        &current_launcher,
+        &before_launcher,
+        &alias::desired(&generation.plan),
+    )?;
     let mut changed = stop(&generation.plan)?;
+    changed |= launcher.publish(&current_launcher, &before_launcher)?;
     for kind in [
         "grant_sudoers",
         "grant_sudo_conf",
@@ -1115,6 +1160,9 @@ pub(super) fn restore(generation: &RetainedSetupGeneration) -> Result<bool> {
     for change in &changes {
         change.verify_restored()?;
     }
+    if launcher.observe()? != before_launcher {
+        bail!("sudo-rs launcher restoration is incomplete");
+    }
     Ok(changed)
 }
 
@@ -1122,6 +1170,9 @@ pub(super) fn verify_restored(generation: &RetainedSetupGeneration) -> Result<()
     let files = desired_files(&generation.plan, &generation.candidate_documents)?;
     for file in &files {
         FileChange::new(file, prior(generation, file.kind)?)?.verify_restored()?;
+    }
+    if Alias::system().observe()? != alias::before(generation)? {
+        bail!("sudo-rs launcher restoration is incomplete");
     }
     let state = native::observe()?;
     if !state.stopped || state.enabled {

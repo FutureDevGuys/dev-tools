@@ -3,6 +3,9 @@ use super::*;
 
 pub(in crate::setup_v3) struct ComponentMaintenance {
     files: Vec<ComponentFile>,
+    /// The `sudo-rs` stand-in, with its retained state before the candidate
+    /// and the state that the candidate publishes. Withdrawal removes it.
+    launcher: Option<(Alias, Link, Link)>,
 }
 
 struct ComponentFile {
@@ -43,14 +46,42 @@ impl ComponentMaintenance {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self { files })
+        Ok(Self {
+            files,
+            launcher: Some((
+                Alias::system(),
+                alias::before(generation)?,
+                alias::desired(plan),
+            )),
+        })
     }
 
     pub(in crate::setup_v3) fn observe(&self, uninstall: bool) -> Result<()> {
         for file in &self.files {
             file.observe(uninstall)?;
         }
+        self.observe_launcher()?;
         Ok(())
+    }
+
+    /// The stand-in is in its retained state before the candidate, the
+    /// candidate's, or absent after a withdrawal began.
+    fn observe_launcher(&self) -> Result<Option<Link>> {
+        let Some((launcher, before, desired)) = &self.launcher else {
+            return Ok(None);
+        };
+        let current = launcher.observe()?;
+        alias::require_known_or_absent(&current, before, desired)?;
+        Ok(Some(current))
+    }
+
+    fn publish_launcher(&self, target: impl FnOnce(&Link) -> Link) -> Result<bool> {
+        match (&self.launcher, self.observe_launcher()?) {
+            (Some((launcher, _, desired)), Some(current)) => {
+                launcher.publish(&current, &target(desired))
+            }
+            _ => Ok(false),
+        }
     }
 
     pub(in crate::setup_v3) fn stop(&self, uninstall: bool) -> Result<bool> {
@@ -94,6 +125,7 @@ impl ComponentMaintenance {
         for file in &self.files {
             changed |= file.publish(file.desired.bytes.as_deref(), false)?;
         }
+        changed |= self.publish_launcher(Link::clone)?;
         native::reload()?;
         if plan.intent.activation == Activation::Transparent {
             native::activate()?;
@@ -108,7 +140,7 @@ impl ComponentMaintenance {
             bail!("component withdrawal requires a stopped disabled coordinator");
         }
         crate::setup::restoration::require_grant_domain_empty()?;
-        let mut changed = false;
+        let mut changed = self.publish_launcher(|_| Link::Absent)?;
         for kind in [
             "grant_sudoers",
             "grant_sudo_conf",
@@ -135,6 +167,12 @@ impl ComponentMaintenance {
             if current.as_ref().map(|doc| doc.bytes.as_slice()) != file.withdrawn.as_deref() {
                 bail!("component withdrawal is incomplete");
             }
+        }
+        if self
+            .observe_launcher()?
+            .is_some_and(|current| current != Link::Absent)
+        {
+            bail!("component withdrawal is incomplete");
         }
         let state = native::observe()?;
         if state.loaded || !state.stopped || state.enabled {
@@ -363,7 +401,10 @@ mod tests {
             )
             .unwrap(),
         };
-        let component = ComponentMaintenance { files: vec![file] };
+        let component = ComponentMaintenance {
+            files: vec![file],
+            launcher: None,
+        };
         let file = &component.files[0];
         for uninstall in [false, true] {
             let error = component.observe(uninstall).unwrap_err();

@@ -1,13 +1,13 @@
 use crate::packet::{receive_owned, Packet, FRAME_LIMIT};
+use crate::sudo_routing::{beneath, managed_routing, protected, unified_cgroup};
 use crate::sudo_wire::{Decision, Message, Request, Response, SUDO_HELLO, SUDO_SCHEMA};
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::sys::socket::{self, MsgFlags, SockFlag, SockType, UnixAddr};
 use std::ffi::{CStr, OsStr, OsString};
-use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -212,23 +212,6 @@ fn managed_job(coordinator: i32, identity: &OwnedFd) -> io::Result<bool> {
         (Some(own), Some(theirs)) => Ok(beneath(&own, &theirs)),
         _ => Err(invalid()),
     }
-}
-
-fn beneath(cgroup: &str, ancestor: &str) -> bool {
-    cgroup
-        .strip_prefix(ancestor)
-        .is_some_and(|rest| rest.starts_with('/'))
-}
-
-fn unified_cgroup(record: &Path) -> io::Result<Option<String>> {
-    let membership = std::fs::read_to_string(record)?;
-    if membership.len() > 8192 {
-        return Err(invalid());
-    }
-    Ok(membership
-        .lines()
-        .find_map(|line| line.strip_prefix("0::"))
-        .map(str::to_owned))
 }
 
 fn preflight(client: &mut Client, uid: u32) -> Result<Response, Refusal> {
@@ -482,73 +465,6 @@ pub(crate) fn field<'a>(values: &'a [OsString], name: &[u8]) -> io::Result<&'a O
     found.ok_or_else(invalid)
 }
 
-fn managed_routing(runtime: &Path, uid: u32) -> io::Result<bool> {
-    match protected(runtime, true) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    }
-    let mut names = vec![format!("user-{uid}")];
-    if let Some(path) = unified_cgroup(Path::new("/proc/self/cgroup"))? {
-        if let Some(id) = path
-            .strip_prefix("/system.slice/dev-auth-workload-")
-            .and_then(|tail| tail.strip_suffix(".service"))
-        {
-            if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return Err(denied());
-            }
-            let directory = protected(
-                &Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/')),
-                true,
-            )?;
-            let metadata = directory.metadata()?;
-            let identity = (u128::from(metadata.dev()) << 64) | u128::from(metadata.ino());
-            names.insert(0, format!("workload-{uid}-{identity:032x}"));
-        }
-    }
-    for name in names {
-        match protected(&runtime.join(name), false) {
-            Ok(_) => return Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(false)
-}
-
-fn protected(path: &Path, directory: bool) -> io::Result<File> {
-    if !path.is_absolute()
-        || path.components().any(|component| {
-            !matches!(
-                component,
-                std::path::Component::RootDir | std::path::Component::Normal(_)
-            )
-        })
-    {
-        return Err(denied());
-    }
-    for ancestor in path.parent().ok_or_else(denied)?.ancestors() {
-        let metadata = std::fs::symlink_metadata(ancestor)?;
-        if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-            return Err(denied());
-        }
-    }
-    let file = File::options()
-        .read(true)
-        .custom_flags(nix::libc::O_PATH | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    use std::os::unix::fs::FileTypeExt;
-    if metadata.uid() != 0
-        || (!metadata.file_type().is_socket() && metadata.mode() & 0o022 != 0)
-        || metadata.file_type().is_symlink()
-        || (directory && !metadata.is_dir())
-    {
-        return Err(denied());
-    }
-    Ok(file)
-}
-
 fn quiet(fd: &OwnedFd) -> io::Result<bool> {
     let mut descriptors = [PollFd::new(fd.as_fd(), PollFlags::POLLIN)];
     Ok(poll(&mut descriptors, PollTimeout::ZERO)? == 0)
@@ -796,24 +712,6 @@ mod tests {
             Some(Decision::Native),
             "an answering coordinator decides"
         );
-    }
-
-    #[test]
-    fn only_a_cgroup_beneath_the_coordinators_runs_its_jobs() {
-        let unit = "/system.slice/example.service";
-        assert!(beneath(
-            &format!("{unit}/grant-{0:032x}/exec-{0:032x}", 1),
-            unit
-        ));
-        assert!(
-            !beneath(unit, unit),
-            "the coordinator's own cgroup runs no job"
-        );
-        assert!(!beneath("/system.slice/example.service-sibling/job", unit));
-        assert!(!beneath(
-            "/user.slice/user-1000.slice/session-1.scope",
-            unit
-        ));
     }
 
     #[test]

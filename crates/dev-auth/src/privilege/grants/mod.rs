@@ -37,6 +37,10 @@ mod packet;
 #[cfg(target_os = "linux")]
 pub mod service;
 #[cfg(target_os = "linux")]
+pub(crate) mod sudo_routing;
+#[cfg(target_os = "linux")]
+pub mod sudo_rs;
+#[cfg(target_os = "linux")]
 mod sudo_wire;
 #[cfg(target_os = "linux")]
 mod tty_agent;
@@ -58,6 +62,9 @@ pub(crate) const STOP_SETTLE: std::time::Duration =
         .saturating_add(std::time::Duration::from_secs(5));
 
 pub const SYSTEM_SOCKET: &str = "/run/dev-auth-grants/control.sock";
+
+/// The systemd unit that runs the grant coordinator.
+pub const COORDINATOR_UNIT: &str = "dev-auth-grants.service";
 pub const SYSTEM_POLICY: &str = "/etc/dev-auth/administrator-grants-v1.json";
 
 #[cfg(target_os = "linux")]
