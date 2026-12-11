@@ -27,9 +27,9 @@ use dev_tools_installation::{
     VersionedLayout, VersionedReceipt, VersionedTwoLevelAdoption,
 };
 use dev_tools_release::{
-    accept_verified_release, select_stable_release_assets_with_fallback, verify_release_metadata,
-    ArtifactUrlPolicy, ReleaseAuthority, ReleaseMetadata, ReleaseState as SharedReleaseState,
-    VerifiedRelease as SharedVerifiedRelease,
+    accept_verified_release, read_release_index, select_stable_release_assets_with_fallback,
+    verify_release_metadata, ArtifactUrlPolicy, ReleaseAuthority, ReleaseMetadata,
+    ReleaseState as SharedReleaseState, VerifiedRelease as SharedVerifiedRelease,
 };
 #[cfg(test)]
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -1382,7 +1382,9 @@ fn resolve_release_urls(product: Product) -> Result<(String, String)> {
 
     let releases_url =
         env::var("DEV_TOOLS_RELEASES_URL").unwrap_or_else(|_| RELEASES_URL.to_string());
-    let bytes = https_get(&releases_url, None, METADATA_LIMIT)?.bytes;
+    let bytes = read_release_index(&releases_url, |url, limit| {
+        Ok(https_get(url, None, limit)?.bytes)
+    })?;
     select_product_release_urls(&bytes, product)
 }
 

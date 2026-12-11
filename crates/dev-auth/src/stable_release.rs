@@ -5,7 +5,7 @@ use dev_tools_installation::{
 };
 use dev_tools_release::{
     accept_verified_release, accept_verified_release_at, cache_verified_release, fetch_https,
-    load_cached_release, load_release_state_at, observe_cached_release,
+    load_cached_release, load_release_state_at, observe_cached_release, read_release_index,
     select_stable_release_assets, verify_artifact_bytes, verify_release_metadata,
     ArtifactUrlPolicy, CachedRelease, HttpsPolicy, ReleaseAuthority, ReleaseMetadata, ReleaseState,
     VerifiedRelease,
@@ -261,9 +261,12 @@ fn fetch_latest_stable_observation() -> Result<StableReleaseObservation> {
         bail!("stable release observation time is invalid");
     }
     let policy = release_https_policy();
-    let releases = fetch_https(RELEASES_URL, &policy, METADATA_LIMIT, None)
-        .map_err(|_| anyhow!(ReleaseNetworkFailure))?;
-    let selected = select_stable_release_with_detail_fallback(&releases.bytes, |id| {
+    let releases = read_release_index(RELEASES_URL, |url, limit| {
+        Ok(fetch_https(url, &policy, limit, None)
+            .map_err(|_| anyhow!(ReleaseNetworkFailure))?
+            .bytes)
+    })?;
+    let selected = select_stable_release_with_detail_fallback(&releases, |id| {
         let url = format!("https://api.github.com/repos/FutureDevGuys/dev-tools/releases/{id}");
         Ok(fetch_https(&url, &policy, METADATA_LIMIT, None)
             .map_err(|_| anyhow!(ReleaseNetworkFailure))?

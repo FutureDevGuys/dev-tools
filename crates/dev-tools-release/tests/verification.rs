@@ -2,14 +2,14 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use dev_tools_release::{
     accept_verified_release, build_signed_envelope, build_unsigned_crate_set,
-    build_unsigned_product_manifest, build_unsigned_root_document, fetch_https, release_key_id,
-    root_key_id, select_stable_release_assets, select_stable_release_assets_with_fallback,
-    validate_unsigned_product_manifest, validate_unsigned_release_document, verify_artifact_bytes,
-    verify_crate_package_bytes, verify_crate_set_metadata, verify_release_bytes,
-    verify_release_metadata, ArtifactUrlPolicy, CratePackageSpec, CrateSetAuthority,
-    CrateSetMetadata, CrateSetSpec, EnvelopeSignature, HttpsPolicy, ManifestArtifact,
-    ProductManifestSpec, ReleaseAuthority, ReleaseBundle, ReleaseMetadata, ReleaseState,
-    RootDocumentSpec, RootReleaseKey,
+    build_unsigned_product_manifest, build_unsigned_root_document, fetch_https, read_release_index,
+    release_key_id, root_key_id, select_stable_release_assets,
+    select_stable_release_assets_with_fallback, validate_unsigned_product_manifest,
+    validate_unsigned_release_document, verify_artifact_bytes, verify_crate_package_bytes,
+    verify_crate_set_metadata, verify_release_bytes, verify_release_metadata, ArtifactUrlPolicy,
+    CratePackageSpec, CrateSetAuthority, CrateSetMetadata, CrateSetSpec, EnvelopeSignature,
+    HttpsPolicy, ManifestArtifact, ProductManifestSpec, ReleaseAuthority, ReleaseBundle,
+    ReleaseMetadata, ReleaseState, RootDocumentSpec, RootReleaseKey,
 };
 #[cfg(unix)]
 use dev_tools_release::{
@@ -726,6 +726,66 @@ fn stable_selection_is_product_scoped_and_rejects_prereleases() {
     assert_eq!(selected.version.to_string(), "1.2.3");
     assert_eq!(selected.root_url, "https://github.com/root");
     assert_eq!(selected.manifest_url, "https://github.com/manifest");
+}
+
+fn release_page(tags: &[&str], notes: &str) -> Vec<u8> {
+    let releases = tags
+        .iter()
+        .map(|tag| {
+            json!({
+                "tag_name": tag,
+                "draft": false,
+                "prerelease": false,
+                "body": notes,
+                "assets": [
+                    {"name": "dev-tools-root.json", "browser_download_url": format!("https://github.com/root/{tag}")},
+                    {"name": "product-stable.json", "browser_download_url": format!("https://github.com/manifest/{tag}")}
+                ]
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_vec(&releases).unwrap()
+}
+
+#[test]
+fn release_lists_of_any_length_select_the_newest_release() {
+    // Two releases fill a page here, and the product's only release is on the
+    // second one. Each page is larger than the signed-metadata bound.
+    let notes = "n".repeat(600 * 1024);
+    let first = "https://api.github.com/repos/example/tools/releases?per_page=2";
+    let mut requested = Vec::new();
+    let index = read_release_index(first, |url, limit| {
+        requested.push(url.to_owned());
+        let page = if url == first {
+            release_page(&["other/v9.0.0", "other/v8.0.0"], &notes)
+        } else {
+            release_page(&["product/v1.2.3"], &notes)
+        };
+        assert!(page.len() as u64 <= limit);
+        Ok(page)
+    })
+    .unwrap();
+    assert_eq!(requested, [first.to_owned(), format!("{first}&page=2")]);
+
+    let selected = select_stable_release_assets(
+        &index,
+        "product",
+        "dev-tools-root.json",
+        "product-stable.json",
+    )
+    .unwrap();
+    assert_eq!(selected.version.to_string(), "1.2.3");
+    assert_eq!(selected.root_url, "https://github.com/root/product/v1.2.3");
+}
+
+#[test]
+fn a_release_list_that_never_ends_is_refused() {
+    let page = release_page(&["product/v1.2.3"], "");
+    assert!(read_release_index(
+        "https://api.github.com/repos/example/tools/releases?per_page=1",
+        |_, _| Ok(page.clone()),
+    )
+    .is_err());
 }
 
 #[test]
