@@ -35,6 +35,9 @@ mod native_text;
 #[path = "../../dev-auth/src/privilege/grants/packet.rs"]
 mod packet;
 #[cfg(target_os = "linux")]
+#[path = "../../dev-auth/src/privilege/grants/sudo_routing.rs"]
+mod sudo_routing;
+#[cfg(target_os = "linux")]
 #[path = "../../dev-auth/src/privilege/grants/sudo_wire.rs"]
 mod sudo_wire;
 
