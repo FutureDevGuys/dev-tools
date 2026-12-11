@@ -68,6 +68,49 @@ fn dashboard_transport_bounds_flood_and_accounts_for_every_omitted_record() {
 }
 
 #[test]
+fn dashboard_transport_zero_capacity_reports_only_omissions() {
+    for capacity in [0, 1] {
+        let (tx, rx) = DashboardSender::bounded(None, capacity, &["task".into()]);
+        for (task_id, line) in [
+            ("task", "first"),
+            (RUN_LOG_SCOPE, "run"),
+            ("unknown", "unexpected scope"),
+            ("task", "last"),
+        ] {
+            tx.send(display_record(task_id, line)).unwrap();
+        }
+
+        let (records, bytes, omission_scopes) = rx.backlog_size();
+        assert_eq!(records, capacity);
+        assert_eq!(bytes == 0, capacity == 0);
+        assert_eq!(omission_scopes, 2);
+
+        let mut retained = Vec::new();
+        let mut task_omitted = 0;
+        let mut run_omitted = 0;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                DashboardEvent::LogLine(record) => retained.push(record.line),
+                DashboardEvent::DisplayLogsOmitted { task_id, count } => match task_id.as_str() {
+                    "task" => task_omitted += count,
+                    RUN_LOG_SCOPE => run_omitted += count,
+                    other => panic!("unexpected omission scope: {other}"),
+                },
+                other => panic!("unexpected display event: {other:?}"),
+            }
+        }
+        assert_eq!(task_omitted, 2 - capacity as u64);
+        assert_eq!(run_omitted, 2);
+        if capacity == 0 {
+            assert!(retained.is_empty());
+        } else {
+            assert_eq!(retained, ["last"]);
+        }
+        assert_eq!(rx.backlog_size(), (0, 0, 0));
+    }
+}
+
+#[test]
 fn dashboard_transport_bounds_bytes_and_unknown_omission_scopes() {
     let (tx, rx) = DashboardSender::bounded(None, 100, &["known".into()]);
     for index in 0..100 {

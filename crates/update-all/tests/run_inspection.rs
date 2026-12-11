@@ -765,6 +765,83 @@ fn unsupported_and_oversized_evidence_is_unknown() {
     assert_eq!(report["runs"][0]["run_artifact_status"], "oversized");
 }
 
+fn configured_prune_root(f: &Fixture, suffix: &str) -> PathBuf {
+    let root = f.root.path().join("runs");
+    let path = format!("{}{suffix}", root.display());
+    fs::write(&f.config, format!("[logging]\nrun_dir={path:?}\n")).unwrap();
+    root
+}
+
+#[test]
+fn retention_preview_reports_a_genuinely_absent_or_empty_run_root() {
+    let suffixes: &[&str] = if cfg!(unix) { &["", "/", "/."] } else { &[""] };
+    for present in [false, true] {
+        let f = Fixture::new();
+        let root = f.root.path().join("runs");
+        if !present {
+            fs::remove_dir(&root).unwrap();
+        }
+        for suffix in suffixes {
+            configured_prune_root(&f, suffix);
+            let before = snapshot(f.root.path());
+            let out = f.run(&["runs", "prune", "--dry-run"]);
+            assert_eq!(snapshot(f.root.path()), before);
+            assert!(
+                out.status.success() && out.stderr.is_empty(),
+                "present={present}, suffix={suffix:?}: {out:?}"
+            );
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(
+                report,
+                json!({"dry_run": true, "removed": [], "retained": [], "reclaimed_bytes": 0})
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn retention_preview_rejects_a_dangling_configured_run_root() {
+    assert_dangling_run_root_rejected("");
+}
+
+#[test]
+#[cfg(unix)]
+fn retention_preview_rejects_a_dangling_run_root_with_trailing_slash() {
+    assert_dangling_run_root_rejected("/");
+}
+
+#[test]
+#[cfg(unix)]
+fn retention_preview_rejects_a_dangling_run_root_with_trailing_dot() {
+    assert_dangling_run_root_rejected("/.");
+}
+
+#[cfg(unix)]
+fn assert_dangling_run_root_rejected(suffix: &str) {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new();
+    let root = configured_prune_root(&f, suffix);
+    let missing_target = PathBuf::from("unmounted-runs");
+    fs::remove_dir(&root).unwrap();
+    symlink(&missing_target, &root).unwrap();
+    let before = snapshot(f.root.path());
+
+    let out = f.run(&["runs", "prune", "--dry-run"]);
+    assert_eq!(snapshot(f.root.path()), before);
+    assert_eq!(fs::read_link(&root).unwrap(), missing_target);
+    assert!(!f.root.path().join(missing_target).exists());
+    assert!(!out.status.success(), "suffix={suffix:?}: {out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("run root is not a real directory"),
+        "{error}"
+    );
+    assert!(error.contains(root.to_str().unwrap()), "{error}");
+}
+
 #[test]
 fn retention_prunes_only_expired_runs_with_supported_metadata() {
     let f = Fixture::new();

@@ -3530,6 +3530,7 @@ pub fn planned_action_contract(intent: &DeploymentIntent) -> Vec<SetupActionV3> 
             "install_grant_service",
             "install_grant_sudoers",
             "install_grant_sudo_conf",
+            "install_grant_sudo_rs",
             "reload_service_manager",
         ];
         if intent.activation == Activation::Transparent {
@@ -3603,6 +3604,7 @@ pub fn planned_action_contract(intent: &DeploymentIntent) -> Vec<SetupActionV3> 
             "install_grant_service",
             "install_grant_sudoers",
             "install_grant_sudo_conf",
+            "install_grant_sudo_rs",
             "reload_service_manager",
         ] {
             push(kind, None);

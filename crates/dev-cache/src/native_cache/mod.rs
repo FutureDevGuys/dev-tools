@@ -69,6 +69,8 @@ pub struct NativeCacheReport {
     pub before: Option<Accounting>,
     pub after: Option<Accounting>,
     pub selected_cache_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selection: Option<SelectionPreview>,
     pub deleted_cache_ids: Vec<String>,
     pub reclaimed_bytes: Option<u64>,
     pub exit_code: i32,
@@ -92,6 +94,48 @@ pub struct Accounting {
     pub reclaimable_record_bytes_estimate: u64,
     pub shared_record_bytes: u64,
     pub records: Vec<CacheRecord>,
+}
+
+#[derive(Debug, Serialize)]
+struct SelectionPreview {
+    eligible_cache_ids: Vec<String>,
+    protected_cache_ids: Vec<String>,
+    missing_cache_ids: Vec<String>,
+    eligible_record_bytes_estimate: u64,
+    reclaimable_record_bytes_estimate: Option<u64>,
+    blocked: bool,
+}
+
+impl Accounting {
+    fn preview_selection(&self, requested: &[String]) -> SelectionPreview {
+        let mut ids = requested.to_vec();
+        ids.sort_unstable();
+        let mut eligible_cache_ids = Vec::new();
+        let mut protected_cache_ids = Vec::new();
+        let mut missing_cache_ids = Vec::new();
+        let mut eligible_record_bytes_estimate = 0;
+        for id in ids {
+            // Accounting already sorted and classified every record. Only look up the requested IDs.
+            match self.records.binary_search_by(|record| record.id.cmp(&id)) {
+                Ok(index) if self.records[index].eligible => {
+                    // Validated IDs are distinct, so this is bounded by the checked engine total.
+                    eligible_record_bytes_estimate += self.records[index].bytes;
+                    eligible_cache_ids.push(id);
+                }
+                Ok(_) => protected_cache_ids.push(id),
+                Err(_) => missing_cache_ids.push(id),
+            }
+        }
+        let blocked = !protected_cache_ids.is_empty();
+        SelectionPreview {
+            eligible_cache_ids,
+            protected_cache_ids,
+            missing_cache_ids,
+            eligible_record_bytes_estimate,
+            reclaimable_record_bytes_estimate: (!blocked).then_some(eligible_record_bytes_estimate),
+            blocked,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -217,6 +261,7 @@ impl NativeCacheReport {
             before: None,
             after: None,
             selected_cache_ids: args.cache_id.clone(),
+            selection: None,
             deleted_cache_ids: Vec::new(),
             reclaimed_bytes: Some(0),
             exit_code: 0,
@@ -438,6 +483,9 @@ fn execute_with(
     report.scope = Some(scope.clone());
     let before = report.before.insert(accounting(transport)?);
     if !args.apply {
+        if !args.cache_id.is_empty() {
+            report.selection = Some(before.preview_selection(&args.cache_id));
+        }
         return Ok(());
     }
     if scope.daemon_executable.is_none() {

@@ -27,9 +27,9 @@ use dev_tools_installation::{
     VersionedLayout, VersionedReceipt, VersionedTwoLevelAdoption,
 };
 use dev_tools_release::{
-    accept_verified_release, select_stable_release_assets_with_fallback, verify_release_metadata,
-    ArtifactUrlPolicy, ReleaseAuthority, ReleaseMetadata, ReleaseState as SharedReleaseState,
-    VerifiedRelease as SharedVerifiedRelease,
+    accept_verified_release, latest_product_release, product_artifact_url_policy,
+    product_https_policy, verify_release_metadata, ArtifactUrlPolicy, ReleaseAuthority,
+    ReleaseMetadata, ReleaseState as SharedReleaseState, VerifiedRelease as SharedVerifiedRelease,
 };
 #[cfg(test)]
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -49,9 +49,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use wait_timeout::ChildExt;
 
 const ENGINE_PROTOCOL: u32 = 1;
-const RELEASES_URL: &str =
-    "https://api.github.com/repos/FutureDevGuys/dev-tools/releases?per_page=100";
-const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/FutureDevGuys/dev-tools/releases/download/";
 const METADATA_LIMIT: u64 = 512 * 1024;
 
 #[derive(Debug)]
@@ -290,20 +287,6 @@ enum InstallClassification {
     Absent,
     Managed,
     External,
-}
-
-#[derive(Debug, Deserialize)]
-struct GitHubRelease {
-    tag_name: String,
-    draft: bool,
-    prerelease: bool,
-    assets: Vec<GitHubAsset>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GitHubAsset {
-    name: String,
-    browser_download_url: String,
 }
 
 pub(crate) fn status(product: Product) -> Result<Status> {
@@ -822,10 +805,7 @@ fn release_authority(product: Product) -> ReleaseAuthority {
             vec!["dev-tools-product-v2".into()]
         },
         target: target_id(),
-        artifact_url: ArtifactUrlPolicy::GitHubRelease {
-            owner: "FutureDevGuys".into(),
-            repository: "dev-tools".into(),
-        },
+        artifact_url: product_artifact_url_policy(),
         require_source_commit: product != Product::SkillsSync,
         engine_protocol: ENGINE_PROTOCOL,
     }
@@ -1364,21 +1344,7 @@ fn decode_release_response(
 }
 
 fn release_https_policy() -> dev_tools_release::HttpsPolicy {
-    dev_tools_release::HttpsPolicy {
-        allowed_hosts: [
-            "api.github.com",
-            "github.com",
-            "objects.githubusercontent.com",
-            "github-releases.githubusercontent.com",
-            "release-assets.githubusercontent.com",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect(),
-        max_redirects: 3,
-        timeout: Duration::from_secs(30),
-        user_agent: format!("update-all/{}", env!("CARGO_PKG_VERSION")),
-    }
+    product_https_policy(format!("update-all/{}", env!("CARGO_PKG_VERSION")))
 }
 
 fn resolve_release_urls(product: Product) -> Result<(String, String)> {
@@ -1391,54 +1357,11 @@ fn resolve_release_urls(product: Product) -> Result<(String, String)> {
         _ => bail!("DEV_TOOLS_ROOT_URL and DEV_TOOLS_MANIFEST_URL must be set together"),
     }
 
-    let releases_url =
-        env::var("DEV_TOOLS_RELEASES_URL").unwrap_or_else(|_| RELEASES_URL.to_string());
-    let bytes = https_get(&releases_url, None, METADATA_LIMIT)?.bytes;
-    select_product_release_urls(&bytes, product)
-}
-
-fn select_product_release_urls(bytes: &[u8], product: Product) -> Result<(String, String)> {
-    let selected = select_stable_release_assets_with_fallback(
-        bytes,
-        product.id(),
-        "dev-tools-root.json",
-        &format!("{}-stable.json", product.id()),
-        Some(RELEASE_DOWNLOAD_BASE),
-    )?;
+    let list_url = env::var("DEV_TOOLS_RELEASES_URL").ok();
+    let selected = latest_product_release(product.id(), list_url.as_deref(), |url, limit| {
+        Ok(https_get(url, None, limit)?.bytes)
+    })?;
     Ok((selected.root_url, selected.manifest_url))
-}
-
-fn select_release_urls(releases: &[GitHubRelease], product: Product) -> Result<(String, String)> {
-    let prefix = format!("{}/v", product.id());
-    let selected = releases
-        .iter()
-        .filter(|release| !release.draft && !release.prerelease)
-        .filter_map(|release| {
-            let version = release.tag_name.strip_prefix(&prefix)?;
-            Version::parse(version)
-                .ok()
-                .map(|version| (version, release))
-        })
-        .max_by(|(left, _), (right, _)| left.cmp(right))
-        .map(|(_, release)| release)
-        .with_context(|| format!("no stable {} release is published", product.id()))?;
-    let asset_url = |name: &str| {
-        selected
-            .assets
-            .iter()
-            .find(|asset| asset.name == name)
-            .map(|asset| asset.browser_download_url.clone())
-            .with_context(|| {
-                format!(
-                    "release {} is missing required asset {name}",
-                    selected.tag_name
-                )
-            })
-    };
-    Ok((
-        asset_url("dev-tools-root.json")?,
-        asset_url(&format!("{}-stable.json", product.id()))?,
-    ))
 }
 
 #[cfg(not(unix))]
@@ -3430,63 +3353,6 @@ mod tests {
                 signature: BASE64.encode(key.sign(&bytes).to_bytes()),
             }],
         }
-    }
-
-    fn github_release(tag: &str, draft: bool, prerelease: bool) -> GitHubRelease {
-        GitHubRelease {
-            tag_name: tag.into(),
-            draft,
-            prerelease,
-            assets: vec![
-                GitHubAsset {
-                    name: "dev-tools-root.json".into(),
-                    browser_download_url: format!("https://github.com/root/{tag}"),
-                },
-                GitHubAsset {
-                    name: "dev-cache-stable.json".into(),
-                    browser_download_url: format!("https://github.com/manifest/{tag}"),
-                },
-            ],
-        }
-    }
-
-    #[test]
-    fn product_release_resolution_uses_latest_stable_matching_tag() {
-        let releases = vec![
-            github_release("dev-cache/v1.2.0", false, false),
-            github_release("dev-cache/v9.0.0", true, false),
-            github_release("dev-cache/v8.0.0", false, true),
-            github_release("update-all/v7.0.0", false, false),
-            github_release("dev-cache/v1.10.0", false, false),
-        ];
-        let (root, manifest) = select_release_urls(&releases, Product::DevCache).unwrap();
-        assert!(root.ends_with("dev-cache/v1.10.0"));
-        assert!(manifest.ends_with("dev-cache/v1.10.0"));
-    }
-
-    #[test]
-    fn product_release_resolution_recovers_canonical_urls_from_an_incomplete_index() {
-        let index = serde_json::to_vec(&serde_json::json!([
-            {
-                "tag_name": "dev-cache/v0.1.10",
-                "draft": false,
-                "prerelease": false,
-                "assets": []
-            },
-            {
-                "tag_name": "dev-cache/v0.1.9",
-                "draft": false,
-                "prerelease": false,
-                "assets": [
-                    {"name":"dev-tools-root.json","browser_download_url":"https://github.com/old-root"},
-                    {"name":"dev-cache-stable.json","browser_download_url":"https://github.com/old-manifest"}
-                ]
-            }
-        ]))
-        .unwrap();
-        let (root, manifest) = select_product_release_urls(&index, Product::DevCache).unwrap();
-        assert_eq!(root, "https://github.com/FutureDevGuys/dev-tools/releases/download/dev-cache%2Fv0.1.10/dev-tools-root.json");
-        assert_eq!(manifest, "https://github.com/FutureDevGuys/dev-tools/releases/download/dev-cache%2Fv0.1.10/dev-cache-stable.json");
     }
 
     #[test]

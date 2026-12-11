@@ -30,16 +30,11 @@ Omitted fields become `timeout_secs = 60`, `retries = 0`, and
 `retry_backoff_secs = 0`. A table containing only `retries` therefore selects a
 60-second timeout rather than retaining the built-in timeout.
 
-For `pipx_upgrade`, the complete table takes precedence over
-`UPDATE_ALL_PIPX_UPGRADE_TIMEOUT_SECS`. That environment variable supplies the
-fallback only when the table is absent; the built-in fallback is 180 seconds.
-This complete example retains that built-in timeout and disables configured
-additional attempts. When editing an existing policy, retain its custom timeout
-unless the timeout change is intentional.
+For `pipx_upgrade`, the complete table takes precedence over `UPDATE_ALL_PIPX_UPGRADE_TIMEOUT_SECS`. That environment variable supplies the fallback only when the table is absent; the built-in fallback is 600 seconds. This complete example retains that built-in timeout and disables configured additional attempts. When editing an existing policy, retain its custom timeout unless the timeout change is intentional.
 
 ```toml
 [tasks.pipx_upgrade]
-timeout_secs = 180
+timeout_secs = 600
 retries = 0
 retry_backoff_secs = 0
 ```
@@ -80,7 +75,10 @@ and `depends_on_selected` require healthy predecessors. `after` and
 `after_selected` wait only for terminal outcomes, so a final reconciliation task
 can still run after an earlier failure. The corresponding `*_exclude` fields
 remove exact task IDs only from generated selected-task relationships; explicit
-relationships remain authoritative. Unknown IDs and cycles fail validation.
+relationships remain authoritative. Config validation rejects unknown references
+and checks explicit relationships for cycles in the default catalog cohort for
+each supported OS, before detection and without running adapters. Planning also
+checks the actual selected graph, including generated relationships.
 
 In the unreleased runner correction, a command's configured timeout covers its
 direct-child wait and owned output/input settlement. A child that exits while a
@@ -120,7 +118,7 @@ changes or new rollback eligibility. Its current accepted root, strict custody,
 durable recovery and normal-cleanup protection contract is documented in
 [offline bundles](update-all-offline-bundles.md#retain-a-historical-artifact-without-activation).
 
-If GitHub's release list temporarily omits the root or manifest assets for the newest stable product tag while the canonical downloads exist, Update All uses only those fixed canonical URLs and still authenticates the downloaded bytes before reporting a release or changing an installation. Duplicate named assets and missing downloads remain failures; it never silently selects an older version. [ADR 0024](../crates/update-all/docs/adr/0024-canonical-release-assets-after-incomplete-index.md) owns this bounded discovery fallback.
+Update All reads every page of GitHub's release list, so the number of published releases does not limit updates. If GitHub's release list temporarily omits the root or manifest assets for the newest stable product tag while the canonical downloads exist, Update All uses only those fixed canonical URLs and still authenticates the downloaded bytes before reporting a release or changing an installation. Duplicate named assets and missing downloads remain failures; it never silently selects an older version. [ADR 0024](../crates/update-all/docs/adr/0024-canonical-release-assets-after-incomplete-index.md) owns this bounded discovery fallback.
 
 The supported product values are `update-all`, `dev-cache`, `sync-configs`, and `skills-sync`. The existing `update-all self ...` commands are the direct self-management surface for the updater itself.
 
@@ -134,7 +132,7 @@ Common commands emit `dev-tools-operation-result-v2` with matching common exits,
 
 The Linux and macOS catalogs include four visible managed-product tasks: `builtin/dev-tools-update-all`, `builtin/dev-tools-dev-cache`, `builtin/dev-tools-sync-configs`, and `builtin/dev-tools-skills-sync`. They are detected when `update-all` is on PATH and invoke `update-all product update-if-installed <product> --json` when selected. These commands can check releases and activate updates for installed managed products on qualified runtimes. Absent products remain absent and externally managed commands are not overwritten. Use `--only`, `--exclude`, or `[updaters]` to control selection. For example, `--exclude builtin/dev-tools-update-all,builtin/dev-tools-dev-cache,builtin/dev-tools-sync-configs,builtin/dev-tools-skills-sync` omits all four. `run_all_detected = false` omits automatic selection and permits explicit includes and `--only`.
 
-Windows candidates run ordinary updater tasks. Managed Dev Tools updates are unsupported on Windows, and the Windows catalog omits all four managed-product tasks. See the [Windows release-candidate gate](adr/0146-windows-release-candidates.md).
+Windows candidates run ordinary updater tasks. Managed Dev Tools updates are unsupported on Windows, and the Windows catalog omits all four managed-product tasks. See the [Windows release-candidate gate](adr/0148-windows-release-candidates.md).
 
 Use Update All 0.1.8 or later as the source-bound release seed. The published 0.1.6 binary still has a v1-only online reader and cannot install shared-v2 releases; 0.1.7 corrects that reader but does not create private product-root ancestors during a fresh install under the default `022` umask. Their published bytes are immutable. The successor creates new state-directory ancestors privately, authenticates shared-v2 metadata on its actual download path, preserves source identity and rejects online schema downgrade for Update All, Dev Cache and Sync Configs. Exact Skills Sync 0.1.4 generation 5 remains a bounded online migration exception until that product's source-bound successor ships. This reader policy does not alter receipt-owned rollback or permit an accepted version to acquire different bytes.
 

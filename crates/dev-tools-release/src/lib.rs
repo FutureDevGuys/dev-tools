@@ -13,9 +13,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod https;
+mod product_releases;
 mod stream;
 pub use https::{
     canonical_https_host, probe_https_location, resolve_https_reference, HttpsAdmissionFailure,
+};
+pub use product_releases::{
+    latest_product_release, product_artifact_url_policy, product_https_policy,
+    PRODUCT_DOWNLOAD_BASE,
 };
 pub use stream::{fetch_artifact_to_staging, ArtifactTransferError, ArtifactTransferErrorKind};
 
@@ -24,6 +29,7 @@ use dev_tools_installation::{
 };
 
 const METADATA_LIMIT: usize = 512 * 1024;
+const RELEASE_INDEX_LIMIT: usize = 64 * 1024 * 1024;
 const ARTIFACT_LIMIT: usize = 256 * 1024 * 1024;
 const MAX_MANIFEST_ARTIFACTS: usize = 16;
 const CRATE_PACKAGE_LIMIT: usize = 10 * 1024 * 1024;
@@ -1132,7 +1138,7 @@ pub fn select_stable_release_assets_with_fallback(
     manifest_asset_name: &str,
     canonical_download_base: Option<&str>,
 ) -> Result<SelectedReleaseAssets> {
-    require_bounded(releases_json, METADATA_LIMIT, "release index")?;
+    require_bounded(releases_json, RELEASE_INDEX_LIMIT, "release index")?;
     let safe_asset_name = |name: &str| {
         !name.is_empty()
             && name.len() <= 128

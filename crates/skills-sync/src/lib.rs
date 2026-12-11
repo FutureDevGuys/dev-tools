@@ -200,6 +200,7 @@ struct Options {
     link_policy: LinkPolicy,
     adopt_policy: Option<AdoptPolicy>,
     agent_link_policy: Option<AgentLinkPolicy>,
+    agent_link_policy_from_cli: bool,
     agent_dirs: Vec<PathBuf>,
     adopt_source: String,
     adopt_skill: String,
@@ -582,6 +583,7 @@ impl Options {
             agent_link_policy: env_string("SKILLS_SYNC_AGENT_LINK_POLICY")
                 .map(|value| AgentLinkPolicy::parse(&value))
                 .transpose()?,
+            agent_link_policy_from_cli: false,
             agent_dirs: env_paths("SKILLS_SYNC_AGENT_DIRS"),
             adopt_source: String::new(),
             adopt_skill: String::new(),
@@ -737,6 +739,7 @@ impl Options {
                 "--agent-link-policy" => {
                     let value = required_value(&args, index, "--agent-link-policy")?;
                     options.agent_link_policy = Some(AgentLinkPolicy::parse(value)?);
+                    options.agent_link_policy_from_cli = true;
                     index += 2;
                 }
                 "--agent-dir" => {
@@ -915,6 +918,9 @@ impl App {
             CommandMode::Doctor => {
                 if self.include_global {
                     self.repair_global_lock_endpoints();
+                    if let Some(error) = self.payload.errors.last().cloned() {
+                        return Ok(self.fail(EXIT_USAGE, &error));
+                    }
                 }
             }
             CommandMode::Sync | CommandMode::Status => {}
@@ -969,7 +975,7 @@ impl App {
                 Err(code) => return Ok(code),
             };
         }
-        if self.options.mode == CommandMode::Sync {
+        if matches!(self.options.mode, CommandMode::Sync | CommandMode::Status) {
             if let Err(code) = self.prepare_updates() {
                 return Ok(code);
             }
@@ -1006,6 +1012,18 @@ impl App {
                 .push("internal error: canonical global lock endpoint missing".to_string());
             return;
         };
+
+        if let Some(cause) = &canonical.error {
+            // Repair bootstraps an absent lock, including a genuinely dangling
+            // canonical symlink. An unreadable file is not an empty inventory.
+            if !(canonical.broken && symlink_target_missing(&canonical.path).unwrap_or(false)) {
+                self.payload.errors.push(format!(
+                    "cannot repair global lock {}: {cause}; fix or restore the file, then retry",
+                    canonical.path.display()
+                ));
+                return;
+            }
+        }
 
         let mut merged = create_empty_global_lock();
         let mut imported = Vec::new();
@@ -1947,7 +1965,11 @@ impl App {
                 command: planned.command,
             });
             if !self.options.quiet && self.options.verbose && !output.stdout.is_empty() {
-                print!("{}", output.stdout);
+                if self.options.json_output {
+                    eprint!("{}", output.stdout);
+                } else {
+                    print!("{}", output.stdout);
+                }
             }
         }
         let repairs = self.payload.planned_agent_repairs.clone();
@@ -2517,7 +2539,10 @@ impl App {
                 }
             }
             if !self.payload.agent_link_issues.is_empty()
-                && (self.options.mode == CommandMode::Doctor || self.options.verbose)
+                && (self.options.mode == CommandMode::Doctor
+                    || self.options.verbose
+                    || (self.options.agent_link_policy_from_cli
+                        && self.options.agent_link_policy == Some(AgentLinkPolicy::Warn)))
             {
                 println!(
                     "{} {} {} agent skill link issue(s)",
@@ -2838,10 +2863,15 @@ fn effective_agent_link_policy(options: &Options) -> AgentLinkPolicy {
     }
 }
 
-fn discover_agent_dirs(home: &Path, custom_dirs: &[PathBuf]) -> Vec<AgentDir> {
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+fn xdg_config_home(home: &Path) -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".config"))
+}
+
+fn discover_agent_dirs(home: &Path, custom_dirs: &[PathBuf]) -> Vec<AgentDir> {
+    let config_home = xdg_config_home(home);
     let claude_home = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".claude"));
@@ -2921,9 +2951,7 @@ fn codex_home_dir(home: &Path) -> PathBuf {
 }
 
 fn agent_skill_dir(home: &Path, agent: &str) -> Option<AgentDir> {
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
+    let config_home = xdg_config_home(home);
     let claude_home = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".claude"));
@@ -3651,6 +3679,14 @@ fn should_skip_skill_tree_dir(name: &str) -> bool {
     )
 }
 
+fn symlink_target_missing(path: &Path) -> std::io::Result<bool> {
+    match fs::metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 fn write_json_following_useful_symlink(path: &Path, value: &Value) -> Result<()> {
     runtime::check_cancellation()?;
     if let Some(parent) = path.parent() {
@@ -3660,7 +3696,8 @@ fn write_json_following_useful_symlink(path: &Path, value: &Value) -> Result<()>
     if fs::symlink_metadata(path)
         .map(|metadata| metadata.file_type().is_symlink())
         .unwrap_or(false)
-        && fs::canonicalize(path).is_err()
+        && symlink_target_missing(path)
+            .with_context(|| format!("inspect lock symlink target {}", path.display()))?
     {
         fs::remove_file(path)
             .with_context(|| format!("remove broken symlink {}", path.display()))?;

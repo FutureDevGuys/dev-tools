@@ -24,6 +24,9 @@ fn main() {
         .open(home.join("provider-calls")).unwrap();
     writeln!(log, "{}", args.iter().map(|arg| quoted(arg)).collect::<Vec<_>>().join(" ")).unwrap();
     drop(log);
+    if home.join("list-only").exists() && args != ["list", "-g", "--json"] {
+        std::process::exit(9);
+    }
     if args == ["--version"] {
         print!("{}", fs::read_to_string(home.join("provider-version")).unwrap_or_else(|_| "1.5.25\n".into()));
         return;
@@ -84,6 +87,9 @@ fn main() {
                     #[cfg(unix)]
                     std::os::unix::fs::symlink(&path, &link).unwrap();
                 }
+            }
+            if let Ok(progress) = fs::read_to_string(home.join("restore-progress")) {
+                println!("{progress}");
             }
         }
         _ => std::process::exit(9),

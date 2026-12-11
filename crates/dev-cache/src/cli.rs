@@ -632,7 +632,32 @@ fn relocate_root(cli: &Cli, replacement: &Path) -> Result<i32> {
     Ok(0)
 }
 
+/// Open the root for use. A completely full volume refuses even the writability
+/// probe, and only a collection can end that, so collect once and try again.
 fn open_root(config: &Config) -> Result<RootHandle> {
+    let error = match prepare_root(config) {
+        Err(error) if crate::util::is_storage_full(&error) && config.maintenance.automatic => error,
+        result => return result,
+    };
+    match observe_root(config).and_then(|root| run_automatic_gc(&root, config, true)) {
+        Ok(Some(report)) if report.free_after > 0 => prepare_root(config),
+        Ok(Some(report)) => {
+            let reason = report.failures.first().map_or_else(
+                || "no idle cache is left to clear".to_owned(),
+                |failure| format!("{}: {}", failure.path.display(), failure.error),
+            );
+            Err(error.context(format!("the cache volume is full and {reason}")))
+        }
+        Ok(None) => {
+            Err(error.context("the cache volume is full and another collection is running"))
+        }
+        Err(failed) => Err(error.context(format!(
+            "the cache volume is full and collection failed: {failed:#}"
+        ))),
+    }
+}
+
+fn prepare_root(config: &Config) -> Result<RootHandle> {
     if !config.enabled {
         bail!("routing is disabled");
     }
@@ -1393,12 +1418,12 @@ fn exec_command(config: &Config, args: ExecArgs) -> Result<i32> {
     let repository = Repository::discover(&env::current_dir()?, &root)?
         .context("resolve current workspace scope")?;
     maybe_automatic_gc(&root, config, true);
-    let setup_lease = RootLease::shared(&root, &format!("exec:{:?}", args.adapter))?;
+    let mut setup_lease = RootLease::shared(&root, &format!("exec:{:?}", args.adapter))?;
     let (mut environment, mut resource_ids) =
-        adapter_environment(&root, &repository, args.adapter)?;
+        adapter_environment(&root, &mut setup_lease, &repository, args.adapter)?;
     if args.adapter == Adapter::Cargo && config.sccache.enabled {
         let (sccache_environment, sccache_resources) =
-            adapter_environment(&root, &repository, Adapter::Sccache)?;
+            adapter_environment(&root, &mut setup_lease, &repository, Adapter::Sccache)?;
         environment.extend(sccache_environment);
         resource_ids.extend(sccache_resources);
         if let Some(size) = &config.sccache.cache_size {
@@ -1439,12 +1464,14 @@ fn exec_command(config: &Config, args: ExecArgs) -> Result<i32> {
 
 fn adapter_environment(
     root: &RootHandle,
+    lease: &mut RootLease,
     repository: &Repository,
     adapter: Adapter,
 ) -> Result<(HashMap<String, String>, Vec<String>)> {
     let values = adapter_values(root, repository, adapter);
     let resources = prepare_adapter_environment(
         root,
+        lease,
         repository,
         adapter,
         &values,
@@ -1477,6 +1504,7 @@ fn adapter_values(
 
 fn prepare_adapter_environment(
     root: &RootHandle,
+    lease: &mut RootLease,
     repository: &Repository,
     adapter: Adapter,
     values: &HashMap<String, String>,
@@ -1489,11 +1517,20 @@ fn prepare_adapter_environment(
         .map(|(_, value)| PathBuf::from(value))
         .filter(|path| path.is_absolute())
         .collect();
+    // From here until the command ends, collection leaves these entries alone.
+    lease.hold(
+        resources::routed_ids(root, values)?
+            .iter()
+            .chain([&repository.identity]),
+    )?;
     repository.touch(root)?;
     let mut native = native.clone();
-    for name in ["SCCACHE_SERVER_PORT", "SCCACHE_SERVER_UDS"] {
-        if let Some(value) = values.get(name) {
-            native.environment.insert(name.to_owned(), value.clone());
+    if values.contains_key("SCCACHE_DIR") {
+        for name in ["SCCACHE_SERVER_PORT", "SCCACHE_SERVER_UDS"] {
+            // An address the user chose is not routed, but collection needs it.
+            if let Some(value) = values.get(name).cloned().or_else(|| env::var(name).ok()) {
+                native.environment.insert(name.to_owned(), value);
+            }
         }
     }
     let resource_ids = resources::register_routed(root, adapter, values, &native, hazards)?;
@@ -1514,7 +1551,11 @@ fn gc_command(config: &Config, args: GcArgs, json: bool) -> Result<i32> {
         return Ok(0);
     }
     let root = if args.apply || args.automatic {
-        open_root(config)?
+        match prepare_root(config) {
+            // Too full even for the writability probe, which this pass can end.
+            Err(error) if crate::util::is_storage_full(&error) => observe_root(config)?,
+            root => root?,
+        }
     } else {
         observe_root(config)?
     };
@@ -1527,7 +1568,7 @@ fn gc_command(config: &Config, args: GcArgs, json: bool) -> Result<i32> {
             if json {
                 print_value(
                     true,
-                    &serde_json::json!({"complete":true,"deferred":"active routed command"}),
+                    &serde_json::json!({"complete":true,"deferred":"another collection or root-wide operation"}),
                 )?;
             }
             return Ok(0);
@@ -1689,7 +1730,7 @@ fn run_adapter_intercept(adapter: Adapter, command: &str, args: Vec<OsString>) -
     if automatic_maintenance {
         maybe_automatic_gc(&root, &config, true);
     }
-    let setup_lease = match RootLease::shared(&root, &format!("intercept:{command}")) {
+    let mut setup_lease = match RootLease::shared(&root, &format!("intercept:{command}")) {
         Ok(lease) => lease,
         Err(error) if is_read_only_root_failure(&error) => {
             return delegate_without_cache(&real, &args, compiler_intercept);
@@ -1720,6 +1761,7 @@ fn run_adapter_intercept(adapter: Adapter, command: &str, args: Vec<OsString>) -
     let hazards = adapter_hazards(adapter, &args, &current_dir);
     let resource_ids = match prepare_adapter_environment(
         &root,
+        &mut setup_lease,
         &workspace,
         adapter,
         &environment,
@@ -2477,9 +2519,13 @@ fn cargo_routing(
                     let repository = Repository::discover(&repository_start, &root)?
                         .context("resolve Cargo workspace scope")?;
                     maybe_automatic_gc(&root, config, true);
-                    let setup_lease = RootLease::shared(&root, "cargo-sccache")?;
-                    let (mut environment, registered) =
-                        adapter_environment(&root, &repository, Adapter::Sccache)?;
+                    let mut setup_lease = RootLease::shared(&root, "cargo-sccache")?;
+                    let (mut environment, registered) = adapter_environment(
+                        &root,
+                        &mut setup_lease,
+                        &repository,
+                        Adapter::Sccache,
+                    )?;
                     resource_ids.extend(registered);
                     if resource_ids.is_empty() {
                         drop(setup_lease);
@@ -2574,7 +2620,7 @@ fn cargo_routing(
                 None
             };
             maybe_automatic_gc(&root, config, true);
-            let setup_lease = RootLease::shared(&root, "cargo")?;
+            let mut setup_lease = RootLease::shared(&root, "cargo")?;
             let mut environment = adapter_values(&root, &repository, Adapter::Cargo);
             if let Some(target) = final_target {
                 environment.insert(
@@ -2588,6 +2634,7 @@ fn cargo_routing(
             }
             let registered = prepare_adapter_environment(
                 &root,
+                &mut setup_lease,
                 &repository,
                 Adapter::Cargo,
                 &environment,
@@ -2597,7 +2644,7 @@ fn cargo_routing(
             resource_ids.extend(registered);
             if config.sccache.enabled {
                 let (sccache_environment, registered) =
-                    adapter_environment(&root, &repository, Adapter::Sccache)?;
+                    adapter_environment(&root, &mut setup_lease, &repository, Adapter::Sccache)?;
                 environment.extend(sccache_environment);
                 resource_ids.extend(registered);
                 if let Some(size) = &config.sccache.cache_size {
@@ -2699,34 +2746,96 @@ fn cargo_help_prefix(status: &str) -> String {
     format!("dev-cache: {status}\n\n{help}\n")
 }
 
-fn maybe_automatic_gc(root: &RootHandle, config: &Config, pressure_only: bool) {
+/// Keep the cache bounded as part of ordinary use. Before a command this only
+/// checks free space; afterwards it also checks the cache's size and does the
+/// routine upkeep when either is due.
+fn maybe_automatic_gc(root: &RootHandle, config: &Config, before_command: bool) {
     if !config.maintenance.automatic {
         return;
     }
-    let pressure = gc::pressure_needed(root, &config.gc).unwrap_or(false);
-    if pressure_only && !pressure {
+    let previous = last_automatic_gc(root);
+    let recorded = |key: &str| previous.as_ref().and_then(|value| value[key].as_u64());
+    let since = |time: u64| now_unix().saturating_sub(time);
+    if gc::free_space_short(root, &config.gc).unwrap_or(false) {
+        let min_free = gc::limits(root, &config.gc).map_or(0, |limits| limits.min_free);
+        // A pass that restored the minimum leaves nothing to wait for. One that
+        // could not is repeated at most a tenth of the time, so a volume that
+        // other files fill does not slow every command down.
+        let settled = recorded("free_after").is_some_and(|free| free >= min_free);
+        if !settled
+            && recorded("last_attempt_unix")
+                .is_some_and(|last| since(last) < recorded("took_ms").unwrap_or(0) / 100)
+        {
+            return;
+        }
+        // Another command's pass may be freeing the space this one needs.
+        let started = std::time::Instant::now();
+        let mut outcome = run_automatic_gc(root, config, true);
+        while matches!(outcome, Ok(None))
+            && gc::collection_running(root)
+            && started.elapsed().as_secs() < 30
+        {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if !gc::free_space_short(root, &config.gc).unwrap_or(false) {
+                return;
+            }
+            outcome = run_automatic_gc(root, config, true);
+        }
+        if let Ok(Some(report)) = outcome {
+            if report.free_after < min_free {
+                let gib = |bytes: u64| bytes as f64 / (1_u64 << 30) as f64;
+                eprintln!(
+                    "dev-cache: {} has {:.1} GiB free, below its {:.1} GiB minimum, with nothing idle left to clear. Running commands hold {:.1} GiB of cache; the rest of the volume is not Dev Cache's.",
+                    root.root.display(),
+                    gib(report.free_after),
+                    gib(min_free),
+                    gib(report.in_use_bytes),
+                );
+            }
+        }
         return;
     }
-    let marker = root.control().join("last-automatic-gc.json");
+    if before_command {
+        return;
+    }
+    let routine_due = recorded("last_success_unix")
+        .is_none_or(|last| since(last) >= config.maintenance.interval_hours * 3_600);
+    let outgrown = size_check_outgrown(root, config);
+    if routine_due || outgrown {
+        let _ = run_automatic_gc(root, config, outgrown);
+    }
+}
+
+/// Measure the cache at most every 15 minutes of use, and less often when
+/// measuring is slow, so that it never costs more than about one percent.
+fn size_check_outgrown(root: &RootHandle, config: &Config) -> bool {
+    let marker = root.control().join("last-size-check.json");
     let previous = fs::read(&marker)
-        .and_then(|bytes| {
-            serde_json::from_slice::<serde_json::Value>(&bytes).map_err(std::io::Error::other)
-        })
-        .ok();
-    let due = previous
-        .as_ref()
-        .and_then(|value| value["last_success_unix"].as_u64())
-        .is_none_or(|last| {
-            now_unix().saturating_sub(last) >= config.maintenance.interval_hours * 3_600
-        });
-    let pressure_due = previous
-        .as_ref()
-        .and_then(|value| value["last_attempt_unix"].as_u64())
-        .is_none_or(|last| now_unix().saturating_sub(last) >= 3_600);
-    if (pressure && !pressure_due) || (!pressure && !due) {
-        return;
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    if let Some(previous) = previous {
+        let checked = previous["checked_unix"].as_u64().unwrap_or(0);
+        let took = previous["took_ms"].as_u64().unwrap_or(0);
+        if now_unix().saturating_sub(checked) < (took / 10).max(900) {
+            return false;
+        }
     }
-    let _ = run_automatic_gc(root, config, pressure);
+    let started = std::time::Instant::now();
+    let outgrown = gc::size_limit_exceeded(root, &config.gc).unwrap_or(false);
+    let _ = write_json_atomic(
+        &marker,
+        &serde_json::json!({
+            "checked_unix": now_unix(),
+            "took_ms": started.elapsed().as_millis() as u64,
+        }),
+    );
+    outgrown
+}
+
+fn last_automatic_gc(root: &RootHandle) -> Option<serde_json::Value> {
+    fs::read(root.control().join("last-automatic-gc.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
 }
 
 fn run_automatic_gc(
@@ -2735,18 +2844,18 @@ fn run_automatic_gc(
     pressure: bool,
 ) -> Result<Option<gc::GcReport>> {
     let marker = root.control().join("last-automatic-gc.json");
-    let previous = fs::read(&marker)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-    let last_success = previous
+    let last_success = last_automatic_gc(root)
         .as_ref()
         .and_then(|value| value["last_success_unix"].as_u64());
+    let started = std::time::Instant::now();
     let result = gc::collect_if_idle(
         root,
         &config.gc,
         config.artifacts.stale_after_days,
         &GcOverrides {
-            max_actions: Some(if pressure { 32 } else { 8 }),
+            // Under pressure the targets bound the pass. Counting actions there
+            // would let many tiny entries keep it from the large ones.
+            max_actions: (!pressure).then_some(64),
             ..GcOverrides::default()
         },
         true,
@@ -2754,7 +2863,8 @@ fn run_automatic_gc(
     let now = now_unix();
     match result {
         Ok(Some(report)) => {
-            write_json_atomic(
+            // The outcome matters more than its record, which a full volume refuses.
+            let _ = write_json_atomic(
                 &marker,
                 &serde_json::json!({
                     "schema_version": 1,
@@ -2762,18 +2872,22 @@ fn run_automatic_gc(
                     "last_success_unix": report.complete.then_some(now).or(last_success),
                     "complete": report.complete,
                     "pressure": pressure,
+                    "took_ms": started.elapsed().as_millis() as u64,
                     "bytes_reclaimed": report.bytes_reclaimed,
+                    "free_after": report.free_after,
                     "target_shortfall_bytes": report.target_shortfall_bytes,
+                    "size_limit_bytes": report.size_limit_bytes,
                     "size_limit_shortfall_bytes": report.size_limit_shortfall_bytes,
+                    "in_use_bytes": report.in_use_bytes,
                     "failures": report.failures,
                     "trash_backlog": report.trash_backlog,
                 }),
-            )?;
+            );
             Ok(Some(report))
         }
         Ok(None) => Ok(None),
         Err(error) => {
-            write_json_atomic(
+            let _ = write_json_atomic(
                 &marker,
                 &serde_json::json!({
                     "schema_version": 1,
@@ -2781,9 +2895,10 @@ fn run_automatic_gc(
                     "last_success_unix": last_success,
                     "complete": false,
                     "pressure": pressure,
+                    "took_ms": started.elapsed().as_millis() as u64,
                     "error": format!("{error:#}"),
                 }),
-            )?;
+            );
             Err(error)
         }
     }

@@ -7430,13 +7430,21 @@ fn install_aliases(
         if fs::read_link(&alias).ok().as_deref() == Some(executable) {
             continue;
         }
-        let temporary = alias.with_extension(format!("new-{}", std::process::id()));
-        symlink(executable, &temporary)
-            .with_context(|| format!("stage launcher {}", alias.display()))?;
-        if let Err(error) = fs::rename(&temporary, &alias) {
-            let _ = fs::remove_file(&temporary);
-            return Err(error).with_context(|| format!("install launcher {}", alias.display()));
-        }
+        replace_launcher_link(&alias, executable)?;
+    }
+    Ok(())
+}
+
+/// Point the launcher `alias` at `executable` through a temporary symlink
+/// and a rename, so the path is never absent, and remove the temporary link
+/// if the rename fails.
+pub(crate) fn replace_launcher_link(alias: &Path, executable: &Path) -> Result<()> {
+    let temporary = alias.with_extension(format!("new-{}", std::process::id()));
+    symlink(executable, &temporary)
+        .with_context(|| format!("stage launcher {}", alias.display()))?;
+    if let Err(error) = fs::rename(&temporary, alias) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error).with_context(|| format!("install launcher {}", alias.display()));
     }
     Ok(())
 }

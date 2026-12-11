@@ -5,20 +5,17 @@ use dev_tools_installation::{
 };
 use dev_tools_release::{
     accept_verified_release, accept_verified_release_at, cache_verified_release, fetch_https,
-    load_cached_release, load_release_state_at, observe_cached_release,
-    select_stable_release_assets, verify_artifact_bytes, verify_release_metadata,
-    ArtifactUrlPolicy, CachedRelease, HttpsPolicy, ReleaseAuthority, ReleaseMetadata, ReleaseState,
-    VerifiedRelease,
+    latest_product_release, load_cached_release, load_release_state_at, observe_cached_release,
+    product_artifact_url_policy, product_https_policy, verify_artifact_bytes,
+    verify_release_metadata, CachedRelease, HttpsPolicy, ReleaseAuthority, ReleaseMetadata,
+    ReleaseState, VerifiedRelease,
 };
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-const RELEASES_URL: &str =
-    "https://api.github.com/repos/FutureDevGuys/dev-tools/releases?per_page=100";
 const METADATA_LIMIT: u64 = 512 * 1024;
 const ARTIFACT_LIMIT: u64 = 256 * 1024 * 1024;
 const TRUSTED_ROOT: &str = include_str!("../trust/root-public-key.txt");
@@ -261,11 +258,8 @@ fn fetch_latest_stable_observation() -> Result<StableReleaseObservation> {
         bail!("stable release observation time is invalid");
     }
     let policy = release_https_policy();
-    let releases = fetch_https(RELEASES_URL, &policy, METADATA_LIMIT, None)
-        .map_err(|_| anyhow!(ReleaseNetworkFailure))?;
-    let selected = select_stable_release_with_detail_fallback(&releases.bytes, |id| {
-        let url = format!("https://api.github.com/repos/FutureDevGuys/dev-tools/releases/{id}");
-        Ok(fetch_https(&url, &policy, METADATA_LIMIT, None)
+    let selected = latest_product_release("dev-auth", None, |url, limit| {
+        Ok(fetch_https(url, &policy, limit, None)
             .map_err(|_| anyhow!(ReleaseNetworkFailure))?
             .bytes)
     })?;
@@ -288,66 +282,6 @@ fn fetch_latest_stable_observation() -> Result<StableReleaseObservation> {
         return Err(anyhow!(ReleaseAuthenticityFailure));
     }
     Ok(observation)
-}
-
-#[derive(Deserialize)]
-struct GithubReleaseIdentity {
-    id: u64,
-    tag_name: String,
-    draft: bool,
-    prerelease: bool,
-}
-
-fn latest_stable_release_identity(bytes: &[u8]) -> Result<(u64, String, Version)> {
-    let releases: Vec<GithubReleaseIdentity> =
-        serde_json::from_slice(bytes).context("decode stable release index identity")?;
-    releases
-        .into_iter()
-        .filter(|release| !release.draft && !release.prerelease && release.id > 0)
-        .filter_map(|release| {
-            let version = Version::parse(release.tag_name.strip_prefix("dev-auth/v")?).ok()?;
-            version
-                .pre
-                .is_empty()
-                .then_some((release.id, release.tag_name, version))
-        })
-        .max_by(|left, right| left.2.cmp(&right.2))
-        .context("no stable Dev Auth release identity is published")
-}
-
-fn select_stable_release_with_detail_fallback(
-    releases: &[u8],
-    mut fetch_detail: impl FnMut(u64) -> Result<Vec<u8>>,
-) -> Result<dev_tools_release::SelectedReleaseAssets> {
-    let (id, tag, version) = latest_stable_release_identity(releases)?;
-    let select = |bytes: &[u8]| {
-        select_stable_release_assets(
-            bytes,
-            "dev-auth",
-            "dev-tools-root.json",
-            "dev-auth-stable.json",
-        )
-    };
-    if let Ok(selected) = select(releases) {
-        if selected.version == version {
-            return Ok(selected);
-        }
-        bail!("release index selected a different stable version");
-    }
-    let detail_bytes = fetch_detail(id)?;
-    let detail: GithubReleaseIdentity =
-        serde_json::from_slice(&detail_bytes).context("decode stable release detail identity")?;
-    if detail.id != id || detail.tag_name != tag || detail.draft || detail.prerelease {
-        bail!("stable release detail does not match the selected release identity");
-    }
-    let detail_value: serde_json::Value =
-        serde_json::from_slice(&detail_bytes).context("decode stable release detail")?;
-    let singleton = serde_json::to_vec(&vec![detail_value])?;
-    let selected = select(&singleton)?;
-    if selected.version != version {
-        bail!("stable release detail selected a different version");
-    }
-    Ok(selected)
 }
 
 /// A local status read must authenticate the cached bytes again. An absent
@@ -648,18 +582,7 @@ fn stage_verified_release_bundle(
 }
 
 fn release_https_policy() -> HttpsPolicy {
-    HttpsPolicy {
-        allowed_hosts: BTreeSet::from([
-            "api.github.com".into(),
-            "github.com".into(),
-            "objects.githubusercontent.com".into(),
-            "github-releases.githubusercontent.com".into(),
-            "release-assets.githubusercontent.com".into(),
-        ]),
-        max_redirects: 3,
-        timeout: Duration::from_secs(30),
-        user_agent: format!("dev-auth/{}", env!("CARGO_PKG_VERSION")),
-    }
+    product_https_policy(format!("dev-auth/{}", env!("CARGO_PKG_VERSION")))
 }
 
 fn release_authority() -> Result<ReleaseAuthority> {
@@ -671,10 +594,7 @@ fn release_authority() -> Result<ReleaseAuthority> {
             "dev-auth-product-v2".into(),
         ],
         target: crate::release_manifest::target_id()?,
-        artifact_url: ArtifactUrlPolicy::GitHubRelease {
-            owner: "FutureDevGuys".into(),
-            repository: "dev-tools".into(),
-        },
+        artifact_url: product_artifact_url_policy(),
         require_source_commit: true,
         engine_protocol: 1,
     })
@@ -942,10 +862,7 @@ mod tests {
                 product: "dev-auth".into(),
                 accepted_manifest_schemas: vec!["dev-auth-product-v2".into()],
                 target: target.into(),
-                artifact_url: ArtifactUrlPolicy::GitHubRelease {
-                    owner: "FutureDevGuys".into(),
-                    repository: "dev-tools".into(),
-                },
+                artifact_url: product_artifact_url_policy(),
                 require_source_commit: true,
                 engine_protocol: 1,
             },
@@ -1013,56 +930,6 @@ mod tests {
         tampered.metadata.manifest[0] ^= 1;
         std::fs::write(&path, serde_jcs::to_vec(&tampered).unwrap()).unwrap();
         assert!(load_release_observation_with_authority(&storage, &authority).is_err());
-    }
-
-    #[test]
-    fn release_id_fallback_is_bound_to_the_latest_stable_identity() {
-        let list = serde_json::to_vec(&serde_json::json!([
-            {"id": 14, "tag_name": "dev-auth/v0.4.0", "draft": false, "prerelease": false, "assets": []},
-            {"id": 13, "tag_name": "dev-auth/v0.3.11", "draft": false, "prerelease": false, "assets": []},
-            {"id": 15, "tag_name": "dev-auth/v0.5.0-rc.1", "draft": false, "prerelease": true, "assets": []}
-        ]))
-        .unwrap();
-        let detail = serde_json::to_vec(&serde_json::json!({
-            "id": 14,
-            "tag_name": "dev-auth/v0.4.0",
-            "draft": false,
-            "prerelease": false,
-            "assets": [
-                {"name": "dev-tools-root.json", "browser_download_url": "https://github.com/FutureDevGuys/dev-tools/releases/download/dev-auth%2Fv0.4.0/dev-tools-root.json"},
-                {"name": "dev-auth-stable.json", "browser_download_url": "https://github.com/FutureDevGuys/dev-tools/releases/download/dev-auth%2Fv0.4.0/dev-auth-stable.json"}
-            ]
-        }))
-        .unwrap();
-        let selected = select_stable_release_with_detail_fallback(&list, |id| {
-            assert_eq!(id, 14);
-            Ok(detail.clone())
-        })
-        .unwrap();
-        assert_eq!(selected.version, Version::parse("0.4.0").unwrap());
-        let direct_list = serde_json::to_vec(&serde_json::json!([serde_json::from_slice::<
-            serde_json::Value,
-        >(&detail)
-        .unwrap()]))
-        .unwrap();
-        assert!(
-            select_stable_release_with_detail_fallback(&direct_list, |_| {
-                panic!("complete list assets must not fetch a release detail")
-            })
-            .is_ok()
-        );
-        let mut wrong: serde_json::Value = serde_json::from_slice(&detail).unwrap();
-        wrong["id"] = serde_json::json!(999);
-        assert!(select_stable_release_with_detail_fallback(&list, |_| {
-            Ok(serde_json::to_vec(&wrong).unwrap())
-        })
-        .is_err());
-        wrong["id"] = serde_json::json!(14);
-        wrong["tag_name"] = serde_json::json!("dev-auth/v0.3.11");
-        assert!(select_stable_release_with_detail_fallback(&list, |_| {
-            Ok(serde_json::to_vec(&wrong).unwrap())
-        })
-        .is_err());
     }
 
     #[test]

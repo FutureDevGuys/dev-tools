@@ -977,8 +977,12 @@ pub(crate) fn default_completion_managed_root() -> PathBuf {
         }
     }
 
-    if let Some(xdg_data_home) = env::var_os("XDG_DATA_HOME") {
-        return PathBuf::from(xdg_data_home).join("update-all/completions");
+    // The XDG specification ignores empty and relative base directories on Unix.
+    if let Some(xdg_data_home) = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| !cfg!(unix) || path.is_absolute())
+    {
+        return xdg_data_home.join("update-all/completions");
     }
 
     if let Some(home) = env::var_os("HOME") {
@@ -1111,7 +1115,7 @@ fn persist_ui_choice(ui: UiMode) {
 
 fn resolve_task_policies(cfg: &crate::config::RuntimeConfig) -> TaskPolicies {
     let npm_install_default = env_u64("UPDATE_ALL_NPM_INSTALL_TIMEOUT_SECS", 180);
-    let pipx_upgrade_default = env_u64("UPDATE_ALL_PIPX_UPGRADE_TIMEOUT_SECS", 180);
+    let pipx_upgrade_default = env_u64("UPDATE_ALL_PIPX_UPGRADE_TIMEOUT_SECS", 600);
     TaskPolicies {
         npm_install: cfg
             .policy_or_default("npm_install", TaskPolicy::new(npm_install_default, 0, 0)),

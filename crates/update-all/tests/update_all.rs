@@ -118,6 +118,11 @@ fn config_init_and_strict_validate_are_idempotent_read_surfaces() {
         .assert()
         .success();
     let before = fs::read(&config).unwrap();
+    let generated: toml::Table = std::str::from_utf8(&before).unwrap().parse().unwrap();
+    assert_eq!(
+        generated["tasks"]["pipx_upgrade"]["timeout_secs"].as_integer(),
+        Some(600)
+    );
     command(&home)
         .args(["config", "validate", "--strict", "--path"])
         .arg(&config)
@@ -157,13 +162,6 @@ fn config_validate_checks_discovered_catalogs_without_an_updaters_table() {
                 "schema_version = {schema_version}\n[tasks.\"local/workspace-index\"]\ncommand = \"fixture-program-never-dispatched\"\n"
             );
             fs::write(&catalog, &catalog_text).unwrap();
-            let inspect = query(&["runs", "inspect", "--json"]);
-            assert_eq!(
-                inspect.status.code(),
-                Some(if supported { 0 } else { 3 }),
-                "runtime catalog: {inspect:?}"
-            );
-
             for strict in [false, true] {
                 let mut args = vec!["config", "validate"];
                 if strict {
@@ -172,7 +170,7 @@ fn config_validate_checks_discovered_catalogs_without_an_updaters_table() {
                 let checked = query(&args);
                 assert_eq!(
                     checked.status.code(),
-                    inspect.status.code(),
+                    Some(if supported { 0 } else { 3 }),
                     "config={config_text:?}, schema_version={schema_version}, strict={strict}: {checked:?}"
                 );
                 if supported {
@@ -761,6 +759,90 @@ fn completion_status_reports_retained_snapshot_history_in_json_and_text() {
         .success()
         .stdout(predicate::str::contains("historical_snapshots=1"))
         .stdout(predicate::str::contains("historical_snapshot="));
+}
+
+#[cfg(unix)]
+#[test]
+fn completion_status_uses_standard_xdg_data_defaults_without_writes() {
+    use std::path::Path;
+    use std::process::Output;
+
+    let home = TempDir::new().unwrap();
+    let home_path = home.path().canonicalize().unwrap();
+    let fallback = home_path.join(".local/share/update-all/completions");
+    let xdg_data = home_path.join("data");
+    let configured = home_path.join("environment-override");
+    let explicit = home_path.join("cli-override");
+
+    let run = |xdg: Option<&Path>, from_env: Option<&Path>, from_cli: Option<&Path>| {
+        let mut process = fixture_process(&home);
+        process
+            .env_clear()
+            .env("HOME", &home_path)
+            .env("PATH", home_path.join("no-providers"))
+            .current_dir(&home_path)
+            .args(["completions", "status", "--json"]);
+        if let Some(xdg) = xdg {
+            process.env("XDG_DATA_HOME", xdg);
+        }
+        if let Some(from_env) = from_env {
+            process.env("UPDATE_ALL_COMPLETION_ROOT", from_env);
+        }
+        if let Some(from_cli) = from_cli {
+            process.arg("--managed-root").arg(from_cli);
+        }
+        let output = process.output().expect("run read-only completion status");
+        assert!(fs::read_dir(&home_path).unwrap().next().is_none());
+        output
+    };
+    let assert_root = |case: &str, output: Output, expected: &Path| {
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{case}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("status JSON");
+        assert_eq!(
+            report["root"].as_str().map(Path::new),
+            Some(expected),
+            "{case}"
+        );
+    };
+
+    for (case, xdg) in [
+        ("unset XDG data home", None),
+        ("empty XDG data home", Some(Path::new(""))),
+        ("relative XDG data home", Some(Path::new("relative-data"))),
+    ] {
+        assert_root(case, run(xdg, None, None), &fallback);
+    }
+    assert_root(
+        "absolute XDG data home",
+        run(Some(&xdg_data), None, None),
+        &xdg_data.join("update-all/completions"),
+    );
+    assert_root(
+        "absolute environment override",
+        run(Some(&xdg_data), Some(&configured), None),
+        &configured,
+    );
+    assert_root(
+        "absolute CLI override",
+        run(Some(&xdg_data), Some(&configured), Some(&explicit)),
+        &explicit,
+    );
+
+    let relative = Path::new("relative-override");
+    for output in [
+        run(Some(&xdg_data), Some(relative), None),
+        run(Some(&xdg_data), Some(&configured), Some(relative)),
+    ] {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("managed completion root must be absolute"));
+    }
 }
 
 #[cfg(unix)]
@@ -1366,6 +1448,156 @@ fn sync_cancellation_settles_tasks_finalizes_evidence_and_releases_lock() {
             .count(),
         1
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn deadline_names_the_provider_and_policy_and_stops_further_work() {
+    for engine in ["sync", "async"] {
+        for (provider, pre_command) in [("apt-get", true), ("dnf", false)] {
+            use std::os::unix::fs::PermissionsExt;
+
+            let home = TempDir::new().unwrap();
+            let config = home.path().join("config/update-all");
+            let catalog = config.join("catalog.d/local");
+            fs::create_dir_all(&catalog).unwrap();
+            fs::write(
+                config.join("config.toml"),
+                "[tasks.system_update]\ntimeout_secs=1\nretries=2\n",
+            )
+            .unwrap();
+            let provider_path = home.path().join(provider);
+            let effects = home.path().join("effects");
+            fs::write(
+                &provider_path,
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$EFFECTS\"\nprintf 'partial provider output\\n'\nexec /bin/sleep 15\n",
+            )
+            .unwrap();
+            fs::set_permissions(&provider_path, fs::Permissions::from_mode(0o700)).unwrap();
+            let provider_path = provider_path.to_str().unwrap();
+            let pre = if pre_command {
+                format!("pre_commands=[{{program={provider_path:?},args=[\"update\"]}}]\n")
+            } else {
+                String::new()
+            };
+            fs::write(
+                catalog.join("provider.toml"),
+                format!(
+                    r#"[tasks."local/provider"]
+label="Deadline fixture"
+category="system"
+os=["linux","macos"]
+detect_mode="command_available"
+command={provider_path:?}
+args=["upgrade"]
+policy_key="system_update"
+{pre}"#
+                ),
+            )
+            .unwrap();
+            command(&home)
+                .args([
+                    "--plain",
+                    "--engine-mode",
+                    engine,
+                    "--only",
+                    "local/provider",
+                ])
+                .env("EFFECTS", &effects)
+                .assert()
+                .code(1);
+            let run = only_run(&home);
+            let artifact: serde_json::Value =
+                serde_json::from_slice(&fs::read(run.join("run.json")).unwrap()).unwrap();
+            let task = &artifact["tasks"][0];
+            assert_eq!(task["status"], "failed");
+            let detail = task["detail"].as_str().unwrap();
+            assert!(
+                detail.contains(&format!("timeout running {provider_path} after 1s")),
+                "{detail}"
+            );
+            assert!(detail.contains("task policy `system_update`"), "{detail}");
+            assert_eq!(detail.starts_with("pre-command failed"), pre_command);
+            let expected_effect = if pre_command { "update\n" } else { "upgrade\n" };
+            assert_eq!(fs::read_to_string(&effects).unwrap(), expected_effect);
+            let log = run.join(task["log_file"].as_str().unwrap());
+            assert!(fs::read_to_string(log)
+                .unwrap()
+                .contains("partial provider output"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cancel_during_retry_backoff_settles_without_replaying_the_provider() {
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    use wait_timeout::ChildExt;
+
+    for engine in ["sync", "async"] {
+        let home = TempDir::new().unwrap();
+        let config = home.path().join("config/update-all");
+        let catalog = config.join("catalog.d/local");
+        fs::create_dir_all(&catalog).unwrap();
+        fs::write(
+            config.join("config.toml"),
+            "[tasks.tool_update]\ntimeout_secs=5\nretries=1\nretry_backoff_secs=40\n",
+        )
+        .unwrap();
+        let effects = home.path().join("effects");
+        fs::write(
+            catalog.join("retry.toml"),
+            r#"[tasks."local/retry"]
+label="Retry fixture"
+category="maintenance"
+os=["linux","macos"]
+detect_mode="command_available"
+command="/bin/sh"
+args=["-c", "echo attempted >> \"$EFFECTS\"; echo 'connection reset by peer' >&2; exit 7"]
+policy_key="tool_update"
+"#,
+        )
+        .unwrap();
+        let mut child = fixture_process(&home)
+            .args(["--plain", "--engine-mode", engine, "--only", "local/retry"])
+            .env("EFFECTS", &effects)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_fixture_marker(&effects);
+        let run = only_run(&home);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let delay_logged = loop {
+            if fs::read_to_string(run.join("run.log")).is_ok_and(|log| log.contains("backoff=40s"))
+            {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        kill(
+            Pid::from_raw(i32::try_from(child.id()).unwrap()),
+            Signal::SIGINT,
+        )
+        .unwrap();
+        let status = child.wait_timeout(Duration::from_secs(5)).unwrap();
+        if status.is_none() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert!(delay_logged, "{engine} never entered backoff");
+        assert_eq!(status.and_then(|status| status.code()), Some(3));
+        assert_eq!(fs::read_to_string(effects).unwrap(), "attempted\n");
+        let artifact: serde_json::Value =
+            serde_json::from_slice(&fs::read(run.join("run.json")).unwrap()).unwrap();
+        assert_eq!(artifact["tasks"][0]["status"], "canceled");
+    }
 }
 
 #[cfg(unix)]

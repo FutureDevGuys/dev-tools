@@ -9,8 +9,8 @@ use anyhow::{bail, Context, Result};
 use clap::Args;
 use dev_tools_command::{run_prepared_bounded_command, HeldExecutable};
 use dev_tools_release::{
-    authorized_release_public_key, verify_artifact_bytes, verify_release_set_metadata,
-    ArtifactUrlPolicy, ReleaseAuthority, ReleaseMetadata,
+    authorized_release_public_key, product_artifact_url_policy, verify_artifact_bytes,
+    verify_release_set_metadata, ReleaseAuthority, ReleaseMetadata,
 };
 use semver::Version;
 use serde_json::json;
@@ -623,10 +623,7 @@ fn verify_constructed_product(
             product: product.to_owned(),
             accepted_manifest_schemas: super::manifest_policy::accepted_schemas(product),
             target: target.to_owned(),
-            artifact_url: ArtifactUrlPolicy::GitHubRelease {
-                owner: "FutureDevGuys".into(),
-                repository: "dev-tools".into(),
-            },
+            artifact_url: product_artifact_url_policy(),
             require_source_commit: true,
             engine_protocol: 1,
         },

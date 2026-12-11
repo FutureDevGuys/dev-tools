@@ -3,7 +3,7 @@ authority: canonical
 owner: dev-tools
 ---
 
-# ADR 0146: Windows release candidates for Update All and SyncConfigs
+# ADR 0148: Windows release candidates for Update All and SyncConfigs
 
 status: proposed
 verification: pending

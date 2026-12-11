@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 
+use sync_configs::manifest::{load_manifest, LoadOptions};
+use sync_configs::paths::{PathContext, PathPlatform};
 use tempfile::TempDir;
 
 fn sync_configs() -> Command {
@@ -394,6 +396,125 @@ fn dry_run_init_is_rejected_instead_of_writing() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used"));
 }
 
+fn assert_init_loads_created_entries_dir(manifest_name: &str, entries_dir_name: &str) {
+    let root = TempDir::new().expect("tempdir");
+    let config_dir = root.path().join("config");
+    let config = config_dir.join(manifest_name);
+    let output = sync_configs()
+        .current_dir(root.path())
+        .env("HOME", root.path())
+        .env("USERPROFILE", root.path())
+        .args(["--init", "--log-style", "off", "--log-root"])
+        .arg(root.path().join("logs"))
+        .arg("--config")
+        .arg(&config)
+        .output()
+        .expect("initialize manifest");
+    assert!(
+        output.status.success(),
+        "{manifest_name}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let entries_dir = config_dir.join(entries_dir_name);
+    assert!(entries_dir.join("00-example.yaml").is_file());
+    fs::write(
+        entries_dir.join("10-test.yaml"),
+        r#"
+entries:
+  - name: from_created_directory
+    source: ./source.toml
+    target: ./target.toml
+"#,
+    )
+    .expect("write fragment in the expected directory");
+
+    let context = PathContext::new(
+        PathPlatform::current(),
+        root.path().to_path_buf(),
+        Some(root.path().to_path_buf()),
+        root.path().to_path_buf(),
+        Default::default(),
+    );
+    let loaded = load_manifest(&config, &LoadOptions::default().with_path_context(context))
+        .unwrap_or_else(|error| panic!("loading {manifest_name} after init: {error}"));
+    assert!(loaded
+        .entries
+        .iter()
+        .any(|entry| entry.name == "from_created_directory"));
+}
+
+#[test]
+fn init_loads_created_entries_dir_for_plain_manifest_name() {
+    assert_init_loads_created_entries_dir("project.yaml", "project.d");
+}
+
+#[test]
+fn init_loads_created_entries_dir_for_manifest_name_with_hash() {
+    assert_init_loads_created_entries_dir("project # draft.yaml", "project # draft.d");
+}
+
+#[cfg(unix)]
+#[test]
+fn init_loads_created_entries_dir_for_manifest_name_with_colon() {
+    assert_init_loads_created_entries_dir("project: notes.yaml", "project: notes.d");
+}
+
+#[test]
+fn validate_init_is_rejected_before_scaffolding_or_logging() {
+    for force_init in [false, true] {
+        let root = TempDir::new().expect("tempdir");
+        let manifest = root.path().join("manifest.yaml");
+        let original = b"# keep this manifest\nentries: []\n";
+        if force_init {
+            fs::write(&manifest, original).expect("existing manifest");
+        }
+
+        let mut command = sync_configs();
+        command
+            .current_dir(root.path())
+            .env("HOME", root.path())
+            .env("USERPROFILE", root.path())
+            .env("XDG_STATE_HOME", root.path())
+            .env("LOCALAPPDATA", root.path())
+            .arg("--config")
+            .arg(&manifest)
+            // An invalid log root fences off writes even if the parser lets this combination through.
+            .args(["--validate", "--init", "--log-root", "relative-run-root"]);
+        if force_init {
+            command.arg("--force-init");
+        }
+        let output = command.output().expect("run parser");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "force_init={force_init}: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(
+            stderr.contains("cannot be used")
+                && stderr.contains("--init")
+                && stderr.contains("--validate"),
+            "force_init={force_init}: {stderr}",
+        );
+
+        let paths = fs::read_dir(root.path())
+            .expect("fixture contents")
+            .map(|entry| entry.expect("fixture entry").path())
+            .collect::<Vec<_>>();
+        if force_init {
+            assert_eq!(paths, vec![manifest.clone()]);
+            assert_eq!(
+                fs::read(&manifest).expect("preserved manifest").as_slice(),
+                original
+            );
+        } else {
+            assert!(paths.is_empty(), "unexpected outputs: {paths:?}");
+        }
+    }
+}
+
 #[test]
 fn native_completion_is_available_for_every_supported_shell() {
     for shell in ["bash", "zsh", "fish", "elvish", "powershell"] {
@@ -405,6 +526,95 @@ fn native_completion_is_available_for_every_supported_shell() {
         assert!(!output.stdout.is_empty(), "{shell}");
         assert!(output.stderr.is_empty(), "{shell}");
     }
+}
+
+#[test]
+fn dry_run_reports_no_selected_entries_without_writing() {
+    let root = TempDir::new().expect("tempdir");
+    let empty = root.path().join("empty.yaml");
+    let filtered = root.path().join("filtered.yaml");
+    let source = root.path().join("source.txt");
+    let target = root.path().join("target.txt");
+    let log_root = root.path().join("log");
+    let fixtures = [
+        (&empty, "entries: []\n"),
+        (
+            &filtered,
+            concat!(
+                "entries:\n  - name: fictional-entry\n    mode: copy\n",
+                "    source: ./source.txt\n    target: ./target.txt\n    profiles: [workstation]\n",
+            ),
+        ),
+        (&source, "fictional fixture\n"),
+    ];
+    for (path, contents) in fixtures {
+        fs::write(path, contents).expect("fixture");
+    }
+    let mtimes = || {
+        fixtures.map(|(path, _)| {
+            fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .expect("fixture mtime")
+        })
+    };
+    let original_mtimes = mtimes();
+    let dry_run = |manifest: &std::path::Path, profile: Option<&str>| {
+        let mut command = sync_configs();
+        command
+            .current_dir(root.path())
+            .env_clear()
+            .env("HOME", root.path().join("home"))
+            .env("USERPROFILE", root.path().join("home"))
+            .args([
+                "--dry-run",
+                "--no-color",
+                "--log-style",
+                "off",
+                "--log-root",
+            ])
+            .arg(&log_root)
+            .arg("--config")
+            .arg(manifest);
+        if let Some(profile) = profile {
+            command.args(["--profile", profile]);
+        }
+        let output = command.output().expect("plan fixture");
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        String::from_utf8(output.stdout).expect("UTF-8 report")
+    };
+
+    for manifest in [&empty, &filtered] {
+        assert_eq!(
+            dry_run(manifest, None),
+            "No entries selected; nothing to do.\n",
+            "{}",
+            manifest.display(),
+        );
+    }
+    let selected = dry_run(&filtered, Some("workstation"));
+    assert!(
+        selected.contains("fictional-entry")
+            && selected.contains("would converge filesystem target")
+            && selected.contains("Summary: 1 updated,"),
+        "{selected}",
+    );
+
+    assert!(!target.exists());
+    assert!(!log_root.exists());
+    assert_eq!(mtimes(), original_mtimes);
+    for (path, contents) in fixtures {
+        assert_eq!(
+            fs::read_to_string(path).expect("preserved fixture"),
+            contents
+        );
+    }
+    assert_eq!(
+        fs::read_dir(root.path())
+            .expect("fixture directory")
+            .count(),
+        fixtures.len(),
+    );
 }
 
 #[test]

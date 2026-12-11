@@ -270,7 +270,7 @@ pub(super) fn apply(
     policy: &GcConfig,
     action: &GcAction,
     evidence: &Evidence,
-) -> Result<()> {
+) -> Result<super::Staged> {
     if action.kind != ACTION_KIND
         || action.path != evidence.owner_path
         || action.destination.is_some()
@@ -279,9 +279,9 @@ pub(super) fn apply(
     {
         bail!("orphan action differs from current admission");
     }
-    // Exclusive root coordination excludes catalog/setup publication throughout
-    // this collection. Reconciliation overlap was excluded during planning.
-    // Re-read exact owner/resource evidence, live lease scope and source
+    // The caller's claim on the owner and its Cargo entry excludes every command
+    // that could use or publish either. Reconciliation overlap was excluded
+    // during planning. Re-read exact owner/resource evidence, live lease scope and source
     // disappearance immediately before mutation.
     let resource = read_resource(root, &evidence.resource.resource_id)?;
     if resource != evidence.resource {
@@ -305,9 +305,9 @@ pub(super) fn apply(
     }
     // Both members enter the same existing journal. A failed pre-commit rename
     // restores both; committed recovery finishes only this admitted transaction.
-    super::owned_transaction(root, action)?;
+    let staged = super::stage(root, action)?;
     resources::remove_record(root, &resource.resource_id)?;
-    Ok(())
+    Ok(staged)
 }
 
 fn last_use(record: &ResourceRecord) -> u64 {

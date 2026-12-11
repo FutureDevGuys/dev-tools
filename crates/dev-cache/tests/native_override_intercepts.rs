@@ -83,8 +83,8 @@ impl Fixture {
         };
         config.maintenance.automatic = false;
         config.sccache.cache_size = Some("2G".to_owned());
-        config.gc.min_free_bytes = 0;
-        config.gc.target_free_bytes = 0;
+        config.gc.min_free_bytes = Some(0);
+        config.gc.target_free_bytes = Some(0);
         let config_path = temporary.path().join("config.toml");
         fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
         let path = std::env::join_paths([&intercepts, &upstream]).unwrap();
@@ -376,24 +376,18 @@ fn nonempty_routing_defers_collection_and_preserves_preview_protection() {
             item.resource_id.as_ref() == Some(&records[0].resource_id)
                 && item.reason.contains("active routed command")
         }));
-        assert!(gc::collect_if_idle(
+        let during = gc::collect(
             &fixture.root,
             &fixture.config.gc,
             120,
-            &GcOverrides::default(),
+            &GcOverrides {
+                stale_after_days: Some(0),
+                ..GcOverrides::default()
+            },
             true,
         )
-        .unwrap()
-        .is_none());
-        let busy = gc::collect(
-            &fixture.root,
-            &fixture.config.gc,
-            120,
-            &GcOverrides::default(),
-            true,
-        )
-        .unwrap_err();
-        assert!(busy.to_string().contains("busy"));
+        .unwrap();
+        assert!(during.applied && during.failures.is_empty());
         assert_eq!(fs::read(&sentinel).unwrap(), b"active cache");
         assert!(!native.exists());
         child.finish();
@@ -408,7 +402,7 @@ fn nonempty_routing_defers_collection_and_preserves_preview_protection() {
             true,
         )
         .unwrap()
-        .expect("maintenance starts after the native child and lease settle");
+        .expect("no other collection is running");
         assert!(collected.applied);
         assert!(collected.complete);
         assert!(collected.actions.is_empty());

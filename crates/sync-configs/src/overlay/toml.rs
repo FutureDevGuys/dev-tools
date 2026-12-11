@@ -482,10 +482,12 @@ fn preserve_suppression_directives(original: &str, rendered: String) -> Result<S
 fn commented_target_directives(text: &str) -> Result<Vec<(PathKey, bool, String)>> {
     let parsed = toml_edit::Document::parse(text)
         .map_err(|_| anyhow!("failed to parse TOML comment context"))?;
-    let mut strings = Vec::new();
-    collect_string_spans(parsed.as_item(), &mut strings);
-    strings.sort_by_key(|span| span.start);
-    let mut string_index = 0;
+    // Header-shaped lines inside active values are not table declarations.
+    // Use parser ranges so arrays and inline tables cannot change comment scope.
+    let mut value_spans = Vec::new();
+    collect_value_spans(parsed.as_item(), &mut value_spans);
+    value_spans.sort_by_key(|span| span.start);
+    let mut value_index = 0;
     let mut offset = 0;
     let mut directives = Vec::new();
     let mut active_table = Vec::new();
@@ -493,14 +495,14 @@ fn commented_target_directives(text: &str) -> Result<Vec<(PathKey, bool, String)
         let line = raw_line.trim_end_matches(['\r', '\n']);
         let position = offset + line.len() - line.trim_start().len();
         offset += raw_line.len();
-        while strings
-            .get(string_index)
+        while value_spans
+            .get(value_index)
             .is_some_and(|span| span.end <= position)
         {
-            string_index += 1;
+            value_index += 1;
         }
-        if strings
-            .get(string_index)
+        if value_spans
+            .get(value_index)
             .is_some_and(|span| span.contains(&position))
         {
             continue;
@@ -543,39 +545,23 @@ fn commented_target_directives(text: &str) -> Result<Vec<(PathKey, bool, String)
     Ok(directives)
 }
 
-fn collect_string_spans(item: &Item, spans: &mut Vec<std::ops::Range<usize>>) {
+fn collect_value_spans(item: &Item, spans: &mut Vec<std::ops::Range<usize>>) {
     match item {
-        Item::Value(value) => collect_value_string_spans(value, spans),
+        // A value's range already includes all nested values.
+        Item::Value(value) => spans.extend(value.span()),
         Item::Table(table) => {
             for (_, child) in table.iter() {
-                collect_string_spans(child, spans);
+                collect_value_spans(child, spans);
             }
         }
         Item::ArrayOfTables(tables) => {
             for table in tables.iter() {
                 for (_, child) in table.iter() {
-                    collect_string_spans(child, spans);
+                    collect_value_spans(child, spans);
                 }
             }
         }
         Item::None => {}
-    }
-}
-
-fn collect_value_string_spans(value: &Value, spans: &mut Vec<std::ops::Range<usize>>) {
-    match value {
-        Value::String(_) => spans.extend(value.span()),
-        Value::Array(array) => {
-            for child in array.iter() {
-                collect_value_string_spans(child, spans);
-            }
-        }
-        Value::InlineTable(table) => {
-            for (_, child) in table.iter() {
-                collect_value_string_spans(child, spans);
-            }
-        }
-        _ => {}
     }
 }
 

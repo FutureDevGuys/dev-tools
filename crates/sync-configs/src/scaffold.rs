@@ -4,12 +4,19 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
 pub const EXAMPLE_ROOT_CONFIG: &str = "# Root sync configuration (sync_targets.yaml)\n# - Keep defaults here\n# - Place most entries under `entries_dir` for maintainability\ndefault_mode: symlink\nentries_dir: ./sync_targets.d\n\nentries:\n  # Optional inline entries are still supported\n  - name: single_file\n    source: ../cli/codex/config.toml\n    target: ~/.codex/config.toml\n";
 
 pub const EXAMPLE_ENTRY_CONFIG: &str = "# Example entry file (sync_targets.d/00-example.yaml)\nentries:\n  - name: codex_config\n    group: CLI\n    subgroup: Codex\n    source: ../cli/codex/config.toml\n    target: ~/.codex/config.toml\n    mode: toml_overlay\n\n  - name: example_commands\n    group: CLI\n    subgroup: Example\n    source: ../cli/example/commands\n    target: ~/.example/commands\n    mode: copy\n    directory_strategy: as_directory\n    permissions:\n      file: \"0644\"\n      dir: \"0755\"\n      recursive: true\n";
+
+#[derive(Serialize)]
+struct RootManifest {
+    default_mode: &'static str,
+    entries_dir: String,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScaffoldPaths {
@@ -66,16 +73,21 @@ pub fn initialize(manifest: &Path, force: bool) -> Result<ScaffoldPaths, Scaffol
             "manifest has no parent directory",
         ))
     })?;
+    let entries_name = paths
+        .entries_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("sync_targets.d");
+    let yaml = serde_yaml_ng::to_string(&RootManifest {
+        default_mode: "symlink",
+        entries_dir: format!("./{entries_name}"),
+    })
+    .map_err(io::Error::other)?;
+    let root = format!(
+        "# Root sync configuration.\n# Most entries should live under the entries directory tree.\n{yaml}"
+    );
     fs::create_dir_all(manifest_parent)?;
     fs::create_dir_all(&paths.entries_dir)?;
-    let root = format!(
-        "# Root sync configuration.\n# Most entries should live under the entries directory tree.\ndefault_mode: symlink\nentries_dir: ./{}\n",
-        paths
-            .entries_dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("sync_targets.d")
-    );
     let staged_example = stage(
         &paths.entries_dir,
         ".sync-configs-example.",

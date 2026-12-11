@@ -15,6 +15,8 @@ selection preserves ordinary discovery. Explicit inputs must be regular files
 (including symlinks to regular files); relative and literal whitespace paths
 remain supported. This does not change configuration-file creation commands.
 
+Command timeouts report the configured duration and task policy. Pipx's default is 600 seconds to allow time for work such as rebuilding an interrupted environment. Set `[tasks.pipx_upgrade].timeout_secs` for a different budget, or use `UPDATE_ALL_PIPX_UPGRADE_TIMEOUT_SECS` as a fallback when the configuration does not specify that task policy. A runner timeout stops the current attempt and requires an explicit rerun.
+
 ## Blocked or deferred updates
 
 Task runs return 0 for clean completion or intentional exclusions, 1 for an
@@ -39,6 +41,21 @@ compatible provider and dependent versions through the package manager, then rer
 the full upgrade. A rebuild alone does not establish compatibility when the package
 recipe still requires an older version; a combined-upgrade flag is not an atomic
 compatibility repair.
+
+## Automate an explicit completion sync
+
+The task-run exit codes above do not describe the result of
+`update-all completions sync`. That command can exit 0 even when requested
+completion work failed or was deferred. Its `completion_outcome=` progress
+line is not proof that all the requested work finished.
+
+When calling sync directly from a script, check both the process exit code and
+the final `UPDATE_ALL_RESULT` JSON record. Exit 0 with `updated` or `no_op`
+reports completed work; `no_op` means no changes were reported, not that every
+available completion is up to date. A `failed` or `deferred` result is not
+success. A nonzero exit or missing result record is not success either.
+A custom Update All task that calls sync can set `result_protocol = 1` in
+its task definition to require and interpret the record.
 
 ## Restart after updates
 

@@ -730,3 +730,71 @@ fn toml_comment_directives_exclude_multiline_string_contents() {
     assert_eq!(parsed["disabled"]["enabled"].as_bool(), Some(true));
     assert!(parsed.get("root_option").is_none());
 }
+
+#[test]
+fn toml_comment_directives_keep_table_scope_after_multiline_values() {
+    let source = concat!(
+        "[actual]\ndisabled = true\n",
+        "[not_a_table]\ndisabled = true\n",
+        "[next]\ndisabled = true\n",
+    );
+
+    for (name, value, line_ending) in [
+        ("compact array", "[[\"not_a_table\"]]", "\n"),
+        ("multiline array", "[\n    [\"not_a_table\"]\n]", "\n"),
+        (
+            "multiline array with CRLF",
+            "[\n    [\"not_a_table\"]\n]",
+            "\r\n",
+        ),
+        (
+            "array inside inline table",
+            "{ values = [\n    [\"not_a_table\"]\n] }",
+            "\n",
+        ),
+    ] {
+        let target = format!(
+            "[actual]\nlocal = {value}\n# disabled = false\n[next] # real header\n# disabled = false\n"
+        )
+        .replace('\n', line_ending);
+        let result = toml::overlay_toml_text(
+            source,
+            &target,
+            &TomlOverlayOptions::default(),
+            &BTreeSet::new(),
+        )
+        .unwrap_or_else(|error| panic!("{name}: {error:#}"));
+        let parsed: toml_edit::DocumentMut = result.text.parse().unwrap();
+
+        assert_eq!(
+            result.suppressed,
+            vec![key(&["actual", "disabled"]), key(&["next", "disabled"])],
+            "{name}"
+        );
+        assert!(parsed["actual"].get("disabled").is_none(), "{name}");
+        assert!(parsed["next"].get("disabled").is_none(), "{name}");
+        assert_eq!(
+            parsed["not_a_table"]["disabled"].as_bool(),
+            Some(true),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn toml_comment_directives_ignore_assignment_comments_inside_arrays() {
+    let source = "[actual]\nadded = true\ndisabled = true\n";
+    let target = "[actual]\nlocal = [\n  # added = false\n  1,\n]\n# disabled = false\n";
+    let result = toml::overlay_toml_text(
+        source,
+        target,
+        &TomlOverlayOptions::default(),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    let parsed: toml_edit::DocumentMut = result.text.parse().unwrap();
+
+    assert_eq!(result.suppressed, vec![key(&["actual", "disabled"])]);
+    assert_eq!(parsed["actual"]["added"].as_bool(), Some(true));
+    assert!(parsed["actual"].get("disabled").is_none());
+}

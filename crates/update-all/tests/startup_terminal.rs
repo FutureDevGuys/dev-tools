@@ -347,10 +347,11 @@ policy_key="tool_update"
             assert_eq!(task["detail"], "native terminal verified");
         }
         if matches!(outcome, "timeout" | "blocked-output") {
-            assert!(
-                task["detail"].as_str().unwrap().contains("timeout running"),
-                "{artifact}"
-            );
+            let detail = task["detail"].as_str().unwrap();
+            assert!(detail.contains("timeout running"), "{artifact}");
+            assert!(detail.contains("after 1s"), "{artifact}");
+            assert!(detail.contains("while executing probe"), "{artifact}");
+            assert!(detail.contains("task policy `tool_update`"), "{artifact}");
         }
     }
     let effects = fs::read_to_string(root.path().join("effects")).unwrap();

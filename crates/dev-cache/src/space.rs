@@ -96,7 +96,10 @@ pub(crate) fn observe(
 /// mutation authority. Index memory is proportional to selected paths.
 #[derive(Debug)]
 pub(crate) struct PathMeasurements {
-    pub total: u64,
+    /// What a size limit applies to: workspaces and shared caches. Records,
+    /// trash, stored artifacts and final outputs are outside any pressure pass,
+    /// so counting them would only make it clear everything else.
+    pub disposable: u64,
     pub paths: BTreeMap<PathBuf, u64>,
 }
 
@@ -136,6 +139,7 @@ fn measure_paths_observed(
     let observation = scan_with_files(
         root,
         &AtomicBool::new(false),
+        true,
         |path, entries| {
             unobserved.remove(path);
             visited(path, entries);
@@ -147,7 +151,11 @@ fn measure_paths_observed(
     }
     validate_unobserved_candidates(&unobserved)?;
     Ok(PathMeasurements {
-        total: observation.bytes.ok_or("incomplete-observation")?,
+        disposable: observation
+            .repos_bytes
+            .zip(observation.shared_bytes)
+            .map(|(workspaces, shared)| workspaces + shared)
+            .ok_or("incomplete-observation")?,
         paths: measured,
     })
 }
@@ -181,7 +189,7 @@ fn add_file_sizes(
     Ok(())
 }
 
-fn validate_root(root: &RootHandle) -> Result<(), &'static str> {
+pub(crate) fn validate_root(root: &RootHandle) -> Result<(), &'static str> {
     // Do not turn a malformed domain selector or a redirected ancestor into a
     // new traversal root. These are pathname preflights, not retained custody.
     let relative = root
@@ -210,12 +218,23 @@ fn validate_root(root: &RootHandle) -> Result<(), &'static str> {
 }
 
 fn scan(root: &RootHandle, cancelled: &AtomicBool, visited: impl FnMut(&Path, u64)) -> Observation {
-    scan_with_files(root, cancelled, visited, |_, _| Ok(()))
+    scan_with_files(root, cancelled, false, visited, |_, _| Ok(()))
+}
+
+/// Running commands delete their own files while this walks.
+fn passable(error: &walkdir::Error, skip_unreadable: bool) -> bool {
+    error.io_error().is_some_and(|io| {
+        io.kind() == std::io::ErrorKind::NotFound
+            || (skip_unreadable && io.kind() == std::io::ErrorKind::PermissionDenied)
+    })
 }
 
 fn scan_with_files(
     root: &RootHandle,
     cancelled: &AtomicBool,
+    // Collection measures what it can read. One directory a tool left
+    // unreadable must not keep it from everything else.
+    skip_unreadable: bool,
     mut visited: impl FnMut(&Path, u64),
     mut observed_file: impl FnMut(&Path, u64) -> Result<(), &'static str>,
 ) -> Observation {
@@ -241,6 +260,9 @@ fn scan_with_files(
         let Some(entry) = entries.next() else { break };
         let entry = match entry {
             Ok(entry) => entry,
+            Err(error) if error.depth() > 0 && passable(&error, skip_unreadable) => {
+                continue;
+            }
             Err(_) => {
                 result.fail("tree-observation-failed");
                 return result;
@@ -259,6 +281,9 @@ fn scan_with_files(
         // entry and use that same observation for both total and class sizes.
         let metadata = match entry.metadata() {
             Ok(metadata) => metadata,
+            Err(error) if entry.depth() > 0 && passable(&error, skip_unreadable) => {
+                continue;
+            }
             Err(_) => {
                 result.fail("metadata-observation-failed");
                 return result;
@@ -436,7 +461,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_disappearing_entry_fails_without_publishing_partial_sizes() {
+    fn an_entry_removed_by_a_running_command_is_not_counted() {
         let (_temp, root) = fixture();
         let disappearing = root.shared().join("disappearing");
         fs::write(&disappearing, b"payload").unwrap();
@@ -445,10 +470,9 @@ mod tests {
                 fs::remove_file(path).unwrap();
             }
         });
-        assert!(!observation.complete);
-        assert_eq!(observation.bytes, None);
-        assert_eq!(observation.shared_bytes, None);
-        assert_eq!(observation.error_kind, Some("metadata-observation-failed"));
+        assert!(observation.complete);
+        assert_eq!(observation.shared_bytes, Some(0));
+        assert_eq!(observation.error_kind, None);
     }
 
     #[test]
@@ -545,11 +569,7 @@ mod tests {
             assert!(visits.insert(path.to_owned()), "entry measured twice");
         })
         .unwrap();
-        assert_eq!(
-            measurement.total,
-            crate::util::directory_size(&root.platform_root)
-        );
-        assert_eq!(measurement.total, 26);
+        assert_eq!(measurement.disposable, 26);
         assert_eq!(
             measurement.paths.len(),
             5,
@@ -636,7 +656,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn candidate_measurement_error_never_returns_partial_totals() {
+    fn a_candidate_losing_a_file_is_measured_without_it() {
         let (_temp, root) = fixture();
         let removed = root.shared().join("removed");
         fs::write(&removed, b"data").unwrap();
@@ -645,7 +665,7 @@ mod tests {
                 fs::remove_file(path).unwrap();
             }
         });
-        assert!(matches!(result, Err("metadata-observation-failed")));
+        assert_eq!(result.unwrap().paths[&root.shared()], 0);
     }
 
     #[test]

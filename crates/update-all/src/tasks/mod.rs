@@ -39,7 +39,7 @@ use crate::util::process::{
     run_capture_streaming_controlled_stdin_tty_capture_guarded, run_capture_streaming_foreground,
     run_capture_streaming_stdin_tty_capture, run_capture_streaming_stdin_tty_capture_guarded,
     terminate_process, terminate_process_group, which, CaptureGuard, CaptureGuardReason,
-    ProcessExitError, StreamKind,
+    ProcessExitError, ProcessTimeoutError, StreamKind,
 };
 use anyhow::{bail, Context, Result};
 use is_terminal::IsTerminal;
@@ -49,7 +49,8 @@ use recovery::{
 };
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1510,16 +1511,7 @@ impl SyncContext {
         let mut capture_this_run = capture_foreground_output;
 
         loop {
-            self.ensure_run_evidence_healthy()?;
-            // A request admitted during retry backoff must not launch new work.
-            if cancel::is_cancel_requested()
-                || self
-                    .runtime_control
-                    .as_ref()
-                    .is_some_and(|runtime| runtime.should_cancel(task_id))
-            {
-                return Err(anyhow::anyhow!(crate::Cancelled));
-            }
+            self.check_command_admission(task_id)?;
             let args_for_run = args.clone();
             let task = task_id.to_string();
             let cb = self.build_stream_callback(
@@ -1836,11 +1828,34 @@ impl SyncContext {
                             format_retry_delay(backoff)
                         ),
                     );
-                    if !backoff.is_zero() {
-                        thread::sleep(backoff);
-                    }
+                    self.wait_for_command_retry(task_id, backoff)?;
                 }
             }
+        }
+    }
+
+    fn check_command_admission(&self, task_id: &str) -> Result<()> {
+        self.ensure_run_evidence_healthy()?;
+        if cancel::is_cancel_requested()
+            || self
+                .runtime_control
+                .as_ref()
+                .is_some_and(|runtime| runtime.should_cancel(task_id))
+        {
+            return Err(anyhow::anyhow!(crate::Cancelled));
+        }
+        Ok(())
+    }
+
+    fn wait_for_command_retry(&self, task_id: &str, delay: Duration) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            self.check_command_admission(task_id)?;
+            let remaining = delay.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            thread::sleep(remaining.min(Duration::from_millis(50)));
         }
     }
 
@@ -4057,14 +4072,7 @@ fn run_command_task_inner(
             };
             if process_timed_out(&e) {
                 *runner_timed_out = true;
-                let detail = format_package_manager_timeout_failure(
-                    spec,
-                    &cmd,
-                    &policy,
-                    ctx.run_log.as_ref().map(Arc::as_ref),
-                    &e.to_string(),
-                )
-                .unwrap_or_else(|| format!("{} (see task log for partial output)", e));
+                let detail = build_command_attempt_failure_detail(spec, &cmd, &program, &e);
                 return Ok(failed_command_result_with_report_sections(
                     spec.label.clone(),
                     detail,
@@ -4167,12 +4175,7 @@ fn run_command_task_inner(
                         };
                         return Ok(failed_command_result_with_report_sections(
                             spec.label.clone(),
-                            build_command_failure_detail(
-                                spec,
-                                &cmd,
-                                &program,
-                                &command_error_summary(&retry_err),
-                            ),
+                            build_command_attempt_failure_detail(spec, &cmd, &program, &retry_err),
                             &cmd,
                             &retry_text,
                             Some(&before_report_output),
@@ -4242,21 +4245,6 @@ fn run_command_task_inner(
                             .to_string(),
                     );
                 }
-                if let Some(detail) = format_package_manager_timeout_failure(
-                    spec,
-                    &cmd,
-                    &policy,
-                    ctx.run_log.as_ref().map(Arc::as_ref),
-                    &err_text,
-                ) {
-                    return Ok(failed_command_result_with_report_sections(
-                        spec.label.clone(),
-                        detail,
-                        &cmd,
-                        &err_text,
-                        Some(&before_report_output),
-                    ));
-                }
                 if let Some(plan) = recovery_plan {
                     if plan.actions.contains(&RecoveryAction::DiagnoseOnly) {
                         let mut result = TaskResult::failed(
@@ -4302,7 +4290,7 @@ fn run_command_task_inner(
                             format_retry_delay(retry_delay)
                         ),
                     );
-                    thread::sleep(retry_delay);
+                    ctx.wait_for_command_retry(&spec.id, retry_delay)?;
                     match ctx.run_command_with_policy(
                         &spec.id,
                         &program,
@@ -4333,11 +4321,8 @@ fn run_command_task_inner(
                             };
                             return Ok(failed_command_result_with_report_sections(
                                 spec.label.clone(),
-                                build_command_failure_detail(
-                                    spec,
-                                    &cmd,
-                                    &program,
-                                    &command_error_summary(&retry_err),
+                                build_command_attempt_failure_detail(
+                                    spec, &cmd, &program, &retry_err,
                                 ),
                                 &cmd,
                                 &retry_text,
@@ -5196,16 +5181,16 @@ fn run_command_pre_commands(
                 if class == RuntimeFailureClass::ElevationDenied {
                     return Ok(PreCommandOutcome::Stop(elevation_denied_result(spec)));
                 }
+                let cause = build_command_attempt_failure_detail(spec, &pre_cmd, &program, &err);
+                let detail = format!(
+                    "pre-command failed before primary updater: {}; {cause}",
+                    format_command_for_log(&pre_cmd.program, &pre_cmd.args)
+                );
                 let report_input = join_command_outputs(&combined_output, &err_text);
                 return Ok(PreCommandOutcome::Stop(
                     failed_command_result_with_report_sections(
                         spec.label.clone(),
-                        build_pre_command_failure_detail(
-                            spec,
-                            &pre_cmd,
-                            &program,
-                            &command_error_summary(&err),
-                        ),
+                        detail,
                         cmd,
                         &report_input,
                         None,
@@ -5245,19 +5230,6 @@ fn command_task_for_pre_command(cmd: &CommandTask, pre_command: &CommandPreComma
         external_manager_skip: false,
         result_protocol: None,
     }
-}
-
-fn build_pre_command_failure_detail(
-    spec: &TaskSpec,
-    cmd: &CommandTask,
-    program: &str,
-    err_text: &str,
-) -> String {
-    format!(
-        "pre-command failed before primary updater: {}; {}",
-        format_command_for_log(&cmd.program, &cmd.args),
-        build_command_failure_detail(spec, cmd, program, err_text)
-    )
 }
 
 fn join_command_outputs(existing: &str, next: &str) -> String {
@@ -6322,6 +6294,26 @@ fn build_command_failure_detail(
     format_command_failure_detail(cmd, program, err_text, None)
 }
 
+fn build_command_attempt_failure_detail(
+    spec: &TaskSpec,
+    cmd: &CommandTask,
+    program: &str,
+    error: &anyhow::Error,
+) -> String {
+    if let Some(timeout) = error.downcast_ref::<ProcessTimeoutError>() {
+        let wrapped_command = if timeout.program == cmd.program {
+            String::new()
+        } else {
+            format!(" while executing {}", cmd.program)
+        };
+        return format!(
+            "command failed: {timeout}{wrapped_command} (task policy `{}`; see task log for partial output)",
+            cmd.policy_key
+        );
+    }
+    build_command_failure_detail(spec, cmd, program, &command_error_summary(error))
+}
+
 fn build_final_command_failure_detail(
     cmd: &CommandTask,
     program: &str,
@@ -7101,10 +7093,6 @@ fn package_manager_kind_for_command(
 
 fn command_uses_yay_helper(cmd: &CommandTask) -> bool {
     command_display_name(&cmd.program).eq_ignore_ascii_case("yay")
-}
-
-fn command_reports_aur_helper(cmd: &CommandTask) -> bool {
-    matches!(cmd.report_parser, Some(BuiltinReportParser::Yay)) || command_uses_yay_helper(cmd)
 }
 
 fn package_manager_kind_from_report_parser(
@@ -9161,6 +9149,107 @@ fn builtin_to_task_spec(detected: BuiltinTask, windows_bridge: bool) -> TaskSpec
     }
 }
 
+pub(crate) fn validate_catalog_task_order(
+    custom_tasks: &BTreeMap<String, UpdaterTaskConfig>,
+    run_all_detected: bool,
+    include: &BTreeSet<String>,
+    exclude: &BTreeSet<String>,
+) -> Result<()> {
+    struct CatalogTask<'a> {
+        id: &'a str,
+        category: &'a str,
+        os: &'a [String],
+        predecessors: [&'a [String]; 2],
+        requires_selected_any: &'a [String],
+    }
+
+    let builtin_tasks = crate::updaters::builtin_catalog()?;
+    let candidates = builtin_tasks
+        .iter()
+        .filter(|task| task.enabled_by_default)
+        .map(|task| CatalogTask {
+            id: &task.id,
+            category: &task.category,
+            os: &task.os,
+            predecessors: [&task.depends_on, &task.after],
+            requires_selected_any: &task.requires_selected_any,
+        })
+        .chain(
+            custom_tasks
+                .values()
+                .filter(|task| task.enabled)
+                .map(|task| CatalogTask {
+                    id: &task.id,
+                    category: &task.category,
+                    os: &task.os,
+                    predecessors: [&task.depends_on, &task.after],
+                    requires_selected_any: &task.requires_selected_any,
+                }),
+        )
+        .filter(|task| {
+            (run_all_detected || include.contains(task.id) || include.contains(task.category))
+                && !exclude.contains(task.id)
+                && !exclude.contains(task.category)
+        })
+        .collect::<Vec<_>>();
+
+    // Check explicit edges over each possible file-default cohort. Detection,
+    // command-candidate probes, and generated selected-task edges belong to planning.
+    let no_cli_selection = BTreeSet::new();
+    for host_os in [HostOs::Linux, HostOs::Macos, HostOs::Windows] {
+        let mut selected = candidates
+            .iter()
+            .filter(|task| task.os.iter().any(|name| host_os.matches_name(name)))
+            .collect::<Vec<_>>();
+        let mut required_selected_any = BTreeMap::new();
+        for task in &selected {
+            record_required_selected_any(
+                &mut required_selected_any,
+                task.id,
+                task.requires_selected_any,
+            );
+        }
+        prune_without_required_selected_any(
+            &mut selected,
+            |task| (task.id, task.category),
+            &required_selected_any,
+            &no_cli_selection,
+            include,
+        );
+        let selected_ids = selected.iter().map(|task| task.id.to_string()).collect();
+        let selected_categories = selected
+            .iter()
+            .map(|task| (task.id.to_string(), task.category.to_string()))
+            .collect();
+        let graph = selected
+            .iter()
+            .map(|task| {
+                let dependencies = task
+                    .predecessors
+                    .iter()
+                    .flat_map(|selectors| {
+                        expand_selected_dependency_selectors(
+                            selectors,
+                            &selected_ids,
+                            &selected_categories,
+                            task.id,
+                        )
+                    })
+                    .collect::<BTreeSet<_>>();
+                (task.id, dependencies)
+            })
+            .collect::<Vec<_>>();
+        order_task_ids(
+            graph
+                .iter()
+                .map(|(id, deps)| (*id, deps.iter().map(String::as_str))),
+            |id| id,
+        )
+        .with_context(|| format!("validate updater catalog ordering for {}", host_os.as_str()))?;
+    }
+    Ok(())
+}
+
 fn build_task_specs(
     flags: &Sections,
     host_os: &HostOs,
@@ -9343,8 +9432,9 @@ fn build_task_specs(
         specs.retain(|spec| spec_selected_by_selectors(spec, &only_requested));
     }
 
-    prune_specs_without_required_selected_any(
+    prune_without_required_selected_any(
         &mut specs,
+        |spec| (spec.id.as_str(), spec.category.as_str()),
         &required_selected_any_by_id,
         &only_requested,
         &include_requested,
@@ -9461,22 +9551,29 @@ fn spec_selected_by_selectors(spec: &TaskSpec, selectors: &BTreeSet<String>) -> 
     selectors.contains(&spec.id) || selectors.contains(&spec.category)
 }
 
-fn prune_specs_without_required_selected_any(
-    specs: &mut Vec<TaskSpec>,
+fn prune_without_required_selected_any<T>(
+    tasks: &mut Vec<T>,
+    identity: impl Fn(&T) -> (&str, &str),
     required_selected_any_by_id: &BTreeMap<String, BTreeSet<String>>,
     only_requested: &BTreeSet<String>,
     include_requested: &BTreeSet<String>,
 ) {
     loop {
-        let selected_ids: BTreeSet<String> = specs.iter().map(|spec| spec.id.clone()).collect();
-        let selected_categories: BTreeSet<String> =
-            specs.iter().map(|spec| spec.category.clone()).collect();
-        let before = specs.len();
-        specs.retain(|spec| {
-            let Some(required) = required_selected_any_by_id.get(&spec.id) else {
+        let selected_ids: BTreeSet<String> = tasks
+            .iter()
+            .map(|task| identity(task).0.to_string())
+            .collect();
+        let selected_categories: BTreeSet<String> = tasks
+            .iter()
+            .map(|task| identity(task).1.to_string())
+            .collect();
+        let before = tasks.len();
+        tasks.retain(|task| {
+            let (id, _) = identity(task);
+            let Some(required) = required_selected_any_by_id.get(id) else {
                 return true;
             };
-            if spec_explicitly_selected(spec, only_requested, include_requested) {
+            if only_requested.contains(id) || include_requested.contains(id) {
                 return true;
             }
             required.iter().any(|selector| {
@@ -9484,18 +9581,10 @@ fn prune_specs_without_required_selected_any(
                     || selected_categories.contains(selector.as_str())
             })
         });
-        if specs.len() == before {
+        if tasks.len() == before {
             return;
         }
     }
-}
-
-fn spec_explicitly_selected(
-    spec: &TaskSpec,
-    only_requested: &BTreeSet<String>,
-    include_requested: &BTreeSet<String>,
-) -> bool {
-    only_requested.contains(spec.id.as_str()) || include_requested.contains(spec.id.as_str())
 }
 
 fn expand_selected_dependency_selectors(
@@ -9549,59 +9638,66 @@ fn order_task_specs(specs: Vec<TaskSpec>) -> Result<Vec<TaskSpec>> {
         .into_iter()
         .map(|spec| (spec.id.clone(), spec))
         .collect();
-    let all_specs = spec_by_id.clone();
-    let mut remaining_deps: HashMap<String, usize> = HashMap::new();
-    let mut reverse_deps: HashMap<String, Vec<String>> = HashMap::new();
+    let ordered = order_task_ids(
+        spec_by_id.values().map(|spec| {
+            (
+                spec.id.as_str(),
+                spec.depends_on
+                    .iter()
+                    .map(|dependency| dependency_task_id(dependency)),
+            )
+        }),
+        |id| task_order_key(id, &spec_by_id),
+    )?;
+    Ok(ordered
+        .into_iter()
+        .map(|id| spec_by_id[id].clone())
+        .collect())
+}
 
-    for spec in spec_by_id.values() {
-        remaining_deps.insert(spec.id.clone(), spec.depends_on.len());
-        for dep in &spec.depends_on {
-            reverse_deps
-                .entry(dependency_task_id(dep).to_string())
-                .or_default()
-                .push(spec.id.clone());
+fn order_task_ids<'a, D, K>(
+    graph: impl IntoIterator<Item = (&'a str, D)>,
+    order_key: impl Fn(&'a str) -> K,
+) -> Result<Vec<&'a str>>
+where
+    D: IntoIterator<Item = &'a str>,
+    K: Ord,
+{
+    let mut remaining_deps = HashMap::new();
+    let mut reverse_deps: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut available = BinaryHeap::new();
+    for (id, dependencies) in graph {
+        let mut count = 0;
+        for dependency in dependencies {
+            reverse_deps.entry(dependency).or_default().push(id);
+            count += 1;
+        }
+        if count == 0 {
+            available.push(Reverse((order_key(id), id)));
+        } else {
+            remaining_deps.insert(id, count);
         }
     }
 
-    let mut available: Vec<String> = spec_by_id
-        .values()
-        .filter(|spec| spec.depends_on.is_empty())
-        .map(|spec| spec.id.clone())
-        .collect();
-    let mut pending = spec_by_id;
     let mut ordered = Vec::new();
-
-    while !available.is_empty() {
-        let Some(next_idx) = available
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, id)| task_order_key(id, &all_specs, &pending))
-            .map(|(idx, _)| idx)
-        else {
-            break;
-        };
-        let next_id = available.swap_remove(next_idx);
-        let Some(spec) = pending.remove(&next_id) else {
-            continue;
-        };
-
-        if let Some(children) = reverse_deps.get(&next_id) {
-            for child_id in children {
-                if let Some(dep_count) = remaining_deps.get_mut(child_id) {
-                    *dep_count = dep_count.saturating_sub(1);
-                    if *dep_count == 0 && pending.contains_key(child_id) {
-                        available.push(child_id.clone());
+    while let Some(Reverse((_, id))) = available.pop() {
+        if let Some(children) = reverse_deps.get(id) {
+            for &child in children {
+                if let Some(count) = remaining_deps.get_mut(child) {
+                    *count -= 1;
+                    if *count == 0 {
+                        remaining_deps.remove(child);
+                        available.push(Reverse((order_key(child), child)));
                     }
                 }
             }
         }
-
-        ordered.push(spec);
+        ordered.push(id);
     }
 
-    if !pending.is_empty() {
-        let mut ids: Vec<String> = pending.keys().cloned().collect();
-        ids.sort();
+    if !remaining_deps.is_empty() {
+        let mut ids = remaining_deps.into_keys().collect::<Vec<_>>();
+        ids.sort_unstable();
         bail!("task dependency cycle detected: {}", ids.join(","));
     }
 
@@ -9611,7 +9707,6 @@ fn order_task_specs(specs: Vec<TaskSpec>) -> Result<Vec<TaskSpec>> {
 fn task_order_key(
     id: &str,
     all_specs: &HashMap<String, TaskSpec>,
-    pending_specs: &HashMap<String, TaskSpec>,
 ) -> (u8, u16, String, usize, String, String) {
     let Some(spec) = all_specs.get(id) else {
         return (
@@ -9629,10 +9724,7 @@ fn task_order_key(
         task_category_rank(&root_spec.category),
         task_system_order_rank(&spec.id),
         root_spec.label.to_ascii_lowercase(),
-        pending_specs
-            .get(id)
-            .map(|task| task.depends_on.len())
-            .unwrap_or(spec.depends_on.len()),
+        spec.depends_on.len(),
         spec.label.to_ascii_lowercase(),
         spec.id.clone(),
     )
@@ -9818,8 +9910,8 @@ fn runtime_config_home(host_os: HostOs) -> Option<PathBuf> {
             .map(PathBuf::from)
     } else {
         std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
             .or_else(|| runtime_user_home(host_os).map(|home| home.join(".config")))
     }
 }
@@ -11744,37 +11836,6 @@ fn format_package_manager_failure(err_text: &str) -> Option<String> {
     }
 
     None
-}
-
-fn format_package_manager_timeout_failure(
-    spec: &TaskSpec,
-    cmd: &CommandTask,
-    policy: &TaskPolicy,
-    run_log: Option<&RunLogSink>,
-    err_text: &str,
-) -> Option<String> {
-    if !command_reports_aur_helper(cmd) || !is_command_timeout_error(err_text) {
-        return None;
-    }
-
-    let task_log = run_log
-        .map(|log| {
-            log.run_dir()
-                .join(format!("task-{}.log", task_file_stem(&spec.id)))
-                .display()
-                .to_string()
-        })
-        .unwrap_or_else(|| "the per-task log".to_string());
-
-    Some(format!(
-        "command failed: AUR update timed out after {}s using task policy `{}`; review {task_log} for the package-level cause. Original error: {err_text}",
-        policy.timeout.as_secs(),
-        cmd.policy_key
-    ))
-}
-
-fn is_command_timeout_error(err_text: &str) -> bool {
-    err_text.starts_with("timeout running ")
 }
 
 fn is_pacman_conflicting_files_error(input: &str) -> bool {

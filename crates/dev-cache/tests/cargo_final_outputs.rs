@@ -147,8 +147,8 @@ exec "$UPSTREAM/$program" "$@"
         config.cargo.real_path = Some(upstream.join("cargo"));
         config.sccache.enabled = false;
         config.maintenance.automatic = false;
-        config.gc.min_free_bytes = 0;
-        config.gc.target_free_bytes = 0;
+        config.gc.min_free_bytes = Some(0);
+        config.gc.target_free_bytes = Some(0);
         let config_path = temp.path().join("config.toml");
         let path = std::env::join_paths([&intercepts, &upstream]).unwrap();
         let fixture = Self {

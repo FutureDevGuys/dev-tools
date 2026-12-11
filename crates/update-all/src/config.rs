@@ -1,5 +1,7 @@
 use crate::cli::{EngineMode, UiMode};
 use crate::completions::registry::{Registry, RegistryProvider, RegistryTool};
+use crate::sections::normalize_task_selector;
+use crate::tasks::validate_catalog_task_order;
 use crate::updaters::{
     builtin_catalog, builtin_windows_foundations, BuiltinReportParser, HostOs, PrivilegeMode,
 };
@@ -1500,8 +1502,9 @@ fn collect_updater_task_configs(
 
     for catalog_path in catalog_paths.unwrap_or_default() {
         let catalog_path = resolve_updater_catalog_path(config_path, &catalog_path)?;
-        explicit_paths.insert(catalog_path.clone());
         let catalog = parse_updater_catalog_file(&catalog_path)?;
+        explicit_paths.insert(catalog_path.clone());
+        explicit_paths.insert(updater_catalog_discovery_key(&catalog_path));
         let source = format!("updater catalog {}", catalog_path.display());
         for (id, raw) in catalog.tasks.unwrap_or_default() {
             insert_updater_task_config(&mut tasks, &mut sources, id, raw, source.clone())?;
@@ -1509,7 +1512,10 @@ fn collect_updater_task_configs(
     }
 
     for (namespace, catalog_path) in discovered_updater_catalogs(config_path)? {
-        if explicit_paths.contains(&catalog_path) {
+        if explicit_paths.contains(&catalog_path)
+            || (!explicit_paths.is_empty()
+                && explicit_paths.contains(&updater_catalog_discovery_key(&catalog_path)))
+        {
             continue;
         }
         let catalog = parse_updater_catalog_file(&catalog_path)?;
@@ -1528,6 +1534,28 @@ fn collect_updater_task_configs(
     }
 
     Ok(CollectedUpdaterTaskConfigs { tasks, sources })
+}
+
+fn updater_catalog_discovery_key(path: &Path) -> PathBuf {
+    // Let the filesystem resolve directory aliases, including `..` after a symlink.
+    // Keep the final entry name distinct and never use this key for admission, reads or diagnostics.
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(parent) = parent.canonicalize() {
+            return parent.join(name);
+        }
+    }
+    // Comparison is best-effort: preserve path lookup even when a parent cannot be resolved.
+    if !path.is_absolute() {
+        if let Ok(cwd) = env::current_dir() {
+            return cwd.join(path);
+        }
+    }
+    path.to_path_buf()
 }
 
 fn validate_custom_task_references(
@@ -1915,16 +1943,8 @@ pub fn load_runtime_config(config_path_cli: Option<PathBuf>) -> Result<RuntimeCo
         tasks: task_map,
         updaters: UpdaterConfig {
             run_all_detected: run_all_detected.unwrap_or(true),
-            include: include
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| v.to_ascii_lowercase())
-                .collect(),
-            exclude: exclude
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| v.to_ascii_lowercase())
-                .collect(),
+            include: configured_task_selectors(include),
+            exclude: configured_task_selectors(exclude),
             privilege_mode,
             custom_tasks,
             bootstrap: BootstrapConfig {
@@ -1963,12 +1983,34 @@ pub fn init_config_file(path: Option<PathBuf>, force: bool) -> Result<PathBuf> {
     Ok(out_path)
 }
 
+fn configured_task_selectors(values: Option<Vec<String>>) -> BTreeSet<String> {
+    values
+        .unwrap_or_default()
+        .into_iter()
+        .map(|value| normalize_task_selector(&value))
+        .collect()
+}
+
+fn validate_config_catalogs(path: Option<&Path>, updaters: FileUpdaterConfig) -> Result<()> {
+    let tasks = parse_custom_tasks(collect_updater_task_configs(
+        path,
+        updaters.catalogs,
+        updaters.tasks,
+    )?)?;
+    validate_catalog_task_order(
+        &tasks,
+        updaters.run_all_detected.unwrap_or(true),
+        &configured_task_selectors(updaters.include),
+        &configured_task_selectors(updaters.exclude),
+    )
+}
+
 pub fn validate_config(path: Option<PathBuf>, strict: bool) -> Result<ConfigValidationReport> {
     let resolved = resolve_config_path(path)?;
 
     let Some(cfg_path) = resolved.clone() else {
         // Runtime defaults still discover user catalogs without a primary config.
-        parse_custom_tasks(collect_updater_task_configs(None, None, None)?)?;
+        validate_config_catalogs(None, FileUpdaterConfig::default())?;
         return Ok(ConfigValidationReport {
             path: None,
             warnings: vec!["no config file found; using runtime defaults".to_string()],
@@ -2023,9 +2065,7 @@ pub fn validate_config(path: Option<PathBuf>, strict: bool) -> Result<ConfigVali
         parse_parallel_job_count(jobs).context("validate engine.jobs")?;
     }
 
-    let up = parsed.updaters.unwrap_or_default();
-    let tasks = collect_updater_task_configs(Some(&cfg_path), up.catalogs, up.tasks)?;
-    parse_custom_tasks(tasks)?;
+    validate_config_catalogs(Some(&cfg_path), parsed.updaters.unwrap_or_default())?;
 
     if let Some(bootstrap) = parsed.bootstrap {
         if let Some(foundations) = bootstrap.windows_foundations {

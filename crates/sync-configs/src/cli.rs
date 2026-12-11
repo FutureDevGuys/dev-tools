@@ -158,7 +158,7 @@ pub struct Cli {
     pub print_example: bool,
 
     /// Initialize a root manifest, entries directory, and sample entry.
-    #[arg(long, conflicts_with = "dry_run")]
+    #[arg(long, conflicts_with_all = ["dry_run", "validate"])]
     pub init: bool,
 
     /// Permit --init to overwrite existing scaffold files.
@@ -169,7 +169,8 @@ pub struct Cli {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Validate the selected manifest and profile map without writes or hooks.
+    /// Validate the selected manifest and profile map without applying configuration changes or
+    /// running hooks. Diagnostic logging is enabled by default; use --log-style off to disable it.
     #[arg(long)]
     pub validate: bool,
 

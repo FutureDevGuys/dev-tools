@@ -110,7 +110,10 @@ impl MutationAdapter {
         if !version.pre.is_empty() {
             bail!("retained proof version is not stable");
         }
-        let base = format!("{RELEASE_DOWNLOAD_BASE}update-all/v{version}");
+        let base = format!(
+            "{}update-all/v{version}",
+            dev_tools_release::PRODUCT_DOWNLOAD_BASE
+        );
         Ok(ReleaseMetadata {
             root: https_get(&format!("{base}/dev-tools-root.json"), None, METADATA_LIMIT)?.bytes,
             manifest: https_get(
