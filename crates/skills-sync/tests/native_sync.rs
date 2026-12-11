@@ -51,7 +51,11 @@ impl Fixture {
         self.run_with_output(args, "--json")
     }
     fn run_with_output(&self, args: &[&str], format: &str) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_skills-sync"))
+        self.command(args, format).output().unwrap()
+    }
+    fn command(&self, args: &[&str], format: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_skills-sync"));
+        command
             .env_clear()
             .env("HOME", self.home())
             .env("TMPDIR", self.home())
@@ -59,9 +63,8 @@ impl Fixture {
             .current_dir(self.home())
             .args(args)
             .args(["--global", format, "--skills-cmd"])
-            .arg(self.home().join("provider"))
-            .output()
-            .unwrap()
+            .arg(self.home().join("provider"));
+        command
     }
     fn payload(&self, args: &[&str]) -> Value {
         let output = self.run(args);
@@ -277,6 +280,110 @@ fn preview_file_state(
     }
     entries.sort_by(|left, right| left.0.cmp(&right.0));
     entries
+}
+
+#[test]
+fn status_uses_the_same_xdg_config_home_for_discovery_and_explicit_agent_links() {
+    let fixture = Fixture::new();
+    let home = fixture.home();
+    let work = home.join("work");
+    let relative = work.join("relative");
+    let default = home.join(".config");
+    let absolute = home.join("alternate-config");
+    let missing_absolute = home.join("not-created-yet");
+    let env_custom = home.join("custom-skills");
+    let cli_custom = Path::new("explicit/skills");
+    let agents = [("amp", "agents/skills"), ("opencode", "opencode/skills")];
+
+    // A bad XDG value must not make any of these plausible cwd-relative roots win.
+    for base in [&default, &absolute, &work, &relative] {
+        for (_, subdirectory) in agents {
+            fs::create_dir_all(base.join(subdirectory)).unwrap();
+        }
+    }
+    fs::create_dir_all(&env_custom).unwrap();
+    fs::create_dir_all(work.join(cli_custom)).unwrap();
+    fs::write(home.join("list-only"), "").unwrap();
+    fs::write(home.join("provider-calls"), "").unwrap();
+    let initial = preview_file_state(home);
+    let canonical_dir = home.join(".agents/skills");
+    let cases = [
+        ("unset", None, default.as_path(), true),
+        ("empty", Some(Path::new("")), default.as_path(), true),
+        (
+            "relative",
+            Some(Path::new("relative")),
+            default.as_path(),
+            true,
+        ),
+        ("absolute", Some(absolute.as_path()), absolute.as_path(), true),
+        (
+            "not-created-yet",
+            Some(missing_absolute.as_path()),
+            missing_absolute.as_path(),
+            false,
+        ),
+    ];
+    for (index, (label, xdg, expected_config, discover_config)) in cases.into_iter().enumerate() {
+        let mut command = fixture.command(
+            &["status", "--dry-run", "--agent", "amp", "--agent", "opencode"],
+            "--json",
+        );
+        command
+            .current_dir(&work)
+            .env("SKILLS_SYNC_AGENT_DIRS", &env_custom)
+            .arg("--agent-dir")
+            .arg(cli_custom);
+        if let Some(xdg) = xdg {
+            command.env("XDG_CONFIG_HOME", xdg);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{label}: {output:?}");
+        let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+
+        let mut observed: Vec<_> = payload["agent_dirs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| Path::new(value.as_str().unwrap()).to_path_buf())
+            .collect();
+        let mut expected = vec![
+            canonical_dir.clone(),
+            env_custom.clone(),
+            cli_custom.to_path_buf(),
+        ];
+        if discover_config {
+            expected.extend(agents.map(|(_, subdirectory)| expected_config.join(subdirectory)));
+        }
+        observed.sort();
+        expected.sort();
+        assert_eq!(observed, expected, "{label}: discovered roots");
+
+        let repairs = payload["planned_agent_repairs"].as_array().unwrap();
+        assert_eq!(repairs.len(), agents.len(), "{label}: {repairs:?}");
+        for (agent, subdirectory) in agents {
+            let directory = expected_config.join(subdirectory);
+            let expected = json!({
+                "action": "create_missing_symlink",
+                "name": "tracked",
+                "agent": agent,
+                "agent_dir": directory,
+                "path": directory.join("tracked"),
+                "target": canonical_dir.join("tracked"),
+            });
+            assert!(
+                repairs.contains(&expected),
+                "{label}: {expected} missing from {repairs:?}"
+            );
+        }
+        assert_eq!(payload["applied_agent_repairs"], json!([]), "{label}");
+        assert_eq!(
+            fixture.calls(),
+            "\"list\" \"-g\" \"--json\"\n".repeat(index + 1),
+            "{label}"
+        );
+        assert_eq!(preview_file_state(home), initial, "{label}");
+    }
 }
 
 #[test]
