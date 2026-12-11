@@ -2859,10 +2859,15 @@ fn effective_agent_link_policy(options: &Options) -> AgentLinkPolicy {
     }
 }
 
-fn discover_agent_dirs(home: &Path, custom_dirs: &[PathBuf]) -> Vec<AgentDir> {
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+fn xdg_config_home(home: &Path) -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".config"))
+}
+
+fn discover_agent_dirs(home: &Path, custom_dirs: &[PathBuf]) -> Vec<AgentDir> {
+    let config_home = xdg_config_home(home);
     let claude_home = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".claude"));
@@ -2942,9 +2947,7 @@ fn codex_home_dir(home: &Path) -> PathBuf {
 }
 
 fn agent_skill_dir(home: &Path, agent: &str) -> Option<AgentDir> {
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
+    let config_home = xdg_config_home(home);
     let claude_home = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".claude"));
