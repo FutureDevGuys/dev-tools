@@ -553,6 +553,24 @@ fn build_manifest(arguments: ManifestBuildArgs) -> Result<()> {
 fn construct_product_manifest(arguments: &ManifestBuildArgs) -> Result<Vec<u8>> {
     let artifacts =
         manifest_artifacts(&arguments.product, &arguments.version, &arguments.artifacts)?;
+    if let Some(windows) = artifacts
+        .iter()
+        .find(|artifact| artifact.target == WINDOWS_X86_64)
+    {
+        if !artifacts
+            .iter()
+            .any(|artifact| artifact.target == "linux-x86_64")
+        {
+            bail!("a Windows release must also include its Linux x86-64 artifact");
+        }
+        manifest_policy::require_windows_acceptance(manifest_policy::WindowsBuild {
+            product: &arguments.product,
+            version: &arguments.version,
+            source_commit: &arguments.source_commit,
+            length: windows.length,
+            sha256: &windows.sha256,
+        })?;
+    }
     let trusted_root = read_bounded_file(&arguments.trusted_root_public_key, 256)
         .context("read trusted root public key")?;
     let trusted_root = std::str::from_utf8(&trusted_root)
@@ -1983,15 +2001,11 @@ fn manifest_artifacts(
         }
         let identity = ArtifactIdentity::from_file(&path, ARTIFACT_LIMIT)
             .context("inspect release artifact")?;
-        let executable_suffix = if target.starts_with("windows-") {
-            ".exe"
-        } else {
-            ""
-        };
+        let artifact_name = public_artifact_name(product, version, &target);
         let artifact = ManifestArtifact {
             target: target.clone(),
             url: format!(
-                "https://github.com/FutureDevGuys/dev-tools/releases/download/{product}%2Fv{version}/{product}-{version}-{target}{executable_suffix}"
+                "https://github.com/FutureDevGuys/dev-tools/releases/download/{product}%2Fv{version}/{artifact_name}"
             ),
             length: identity.length,
             sha256: identity.sha256,
@@ -2013,13 +2027,24 @@ fn parse_artifact_argument(value: &str) -> Result<(String, PathBuf)> {
     Ok((target.to_owned(), PathBuf::from(path)))
 }
 
+const WINDOWS_X86_64: &str = "windows-x86_64";
+
+fn public_artifact_name(product: &str, version: &str, target: &str) -> String {
+    let suffix = if target.starts_with("windows-") {
+        ".exe"
+    } else {
+        ""
+    };
+    format!("{product}-{version}-{target}{suffix}")
+}
+
 fn require_accepted_target(product: &str, target: &str) -> Result<()> {
     if !matches!(
         (product, target),
         (
             "update-all" | "dev-auth" | "dev-cache" | "sync-configs" | "skills-sync",
             "linux-x86_64"
-        )
+        ) | ("update-all" | "sync-configs", WINDOWS_X86_64)
     ) {
         bail!("{product} release target is not accepted: {target}");
     }
@@ -2140,7 +2165,7 @@ fn read_bounded_file_with_origin(path: &Path, limit: u64, origin: InputOrigin) -
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     let mut file = options
         .open(path)
         .with_context(|| format!("open release input {}", path.display()))?;

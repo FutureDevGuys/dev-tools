@@ -20,6 +20,25 @@ pub(super) fn require_publishable(product: &str, version: &str, schema: &str) ->
     }
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct WindowsBuild<'a> {
+    pub product: &'a str,
+    pub version: &'a str,
+    pub source_commit: &'a str,
+    pub length: u64,
+    pub sha256: &'a str,
+}
+
+// Add an exact build only after independent reproduction and native acceptance (ADR 0148).
+const ACCEPTED_WINDOWS_BUILDS: &[WindowsBuild<'static>] = &[];
+
+pub(super) fn require_windows_acceptance(build: WindowsBuild<'_>) -> Result<()> {
+    if !ACCEPTED_WINDOWS_BUILDS.contains(&build) {
+        bail!("Windows artifact lacks reviewed reproduction and native acceptance");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
