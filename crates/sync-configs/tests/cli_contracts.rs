@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 
+use sync_configs::manifest::{load_manifest, LoadOptions};
+use sync_configs::paths::{PathContext, PathPlatform};
 use tempfile::TempDir;
 
 fn sync_configs() -> Command {
@@ -392,6 +394,70 @@ fn dry_run_init_is_rejected_instead_of_writing() {
         .expect("run parser");
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used"));
+}
+
+fn assert_init_loads_created_entries_dir(manifest_name: &str, entries_dir_name: &str) {
+    let root = TempDir::new().expect("tempdir");
+    let config_dir = root.path().join("config");
+    let config = config_dir.join(manifest_name);
+    let output = sync_configs()
+        .current_dir(root.path())
+        .env("HOME", root.path())
+        .env("USERPROFILE", root.path())
+        .args(["--init", "--log-style", "off", "--log-root"])
+        .arg(root.path().join("logs"))
+        .arg("--config")
+        .arg(&config)
+        .output()
+        .expect("initialize manifest");
+    assert!(
+        output.status.success(),
+        "{manifest_name}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let entries_dir = config_dir.join(entries_dir_name);
+    assert!(entries_dir.join("00-example.yaml").is_file());
+    fs::write(
+        entries_dir.join("10-test.yaml"),
+        r#"
+entries:
+  - name: from_created_directory
+    source: ./source.toml
+    target: ./target.toml
+"#,
+    )
+    .expect("write fragment in the expected directory");
+
+    let context = PathContext::new(
+        PathPlatform::current(),
+        root.path().to_path_buf(),
+        Some(root.path().to_path_buf()),
+        root.path().to_path_buf(),
+        Default::default(),
+    );
+    let loaded = load_manifest(&config, &LoadOptions::default().with_path_context(context))
+        .unwrap_or_else(|error| panic!("loading {manifest_name} after init: {error}"));
+    assert!(loaded
+        .entries
+        .iter()
+        .any(|entry| entry.name == "from_created_directory"));
+}
+
+#[test]
+fn init_loads_created_entries_dir_for_plain_manifest_name() {
+    assert_init_loads_created_entries_dir("project.yaml", "project.d");
+}
+
+#[test]
+fn init_loads_created_entries_dir_for_manifest_name_with_hash() {
+    assert_init_loads_created_entries_dir("project # draft.yaml", "project # draft.d");
+}
+
+#[cfg(unix)]
+#[test]
+fn init_loads_created_entries_dir_for_manifest_name_with_colon() {
+    assert_init_loads_created_entries_dir("project: notes.yaml", "project: notes.d");
 }
 
 #[test]
