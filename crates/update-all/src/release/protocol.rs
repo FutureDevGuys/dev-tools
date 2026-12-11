@@ -70,10 +70,7 @@ fn migration_authority(product: Product) -> ReleaseAuthority {
             "dev-tools-product-v1".into(),
         ],
         target: target_id(),
-        artifact_url: ArtifactUrlPolicy::GitHubRelease {
-            owner: "FutureDevGuys".into(),
-            repository: "dev-tools".into(),
-        },
+        artifact_url: product_artifact_url_policy(),
         require_source_commit: false,
         engine_protocol: ENGINE_PROTOCOL,
     }

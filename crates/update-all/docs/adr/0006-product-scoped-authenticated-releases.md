@@ -46,7 +46,7 @@ Anonymous GitHub API availability is required when a cached check is not usable.
 Named regression tests:
 
 - `product_subcommands_share_the_release_engine`
-- `product_release_resolution_uses_latest_stable_matching_tag`
+- `the_published_list_is_used_and_a_release_listed_without_assets_stays_the_newest`
 - `authorized_manifest_signature_is_accepted`
 - `revoked_release_key_is_rejected`
 - `rollback_and_equivocation_are_rejected`

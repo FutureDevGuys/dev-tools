@@ -9,9 +9,9 @@ use dev_tools_installation::{write_atomic_document, ArtifactIdentity, DocumentAu
 use dev_tools_product::{BuildInfo, ProductId};
 use dev_tools_release::{
     authorized_release_public_key, build_signed_envelope, build_unsigned_crate_set,
-    build_unsigned_root_document, root_key_id, verify_artifact_bytes, verify_crate_package_bytes,
-    verify_crate_set_metadata, verify_crates_io_package_set, verify_release_metadata,
-    verify_release_set_metadata, verify_root_bytes, ArtifactUrlPolicy, CratePackageSpec,
+    build_unsigned_root_document, product_artifact_url_policy, root_key_id, verify_artifact_bytes,
+    verify_crate_package_bytes, verify_crate_set_metadata, verify_crates_io_package_set,
+    verify_release_metadata, verify_release_set_metadata, verify_root_bytes, CratePackageSpec,
     CrateSetAuthority, CrateSetMetadata, CrateSetSpec, EnvelopeSignature, ManifestArtifact,
     ProductManifestSpec, ReleaseAuthority, ReleaseMetadata, RootDocumentSpec, RootReleaseKey,
     CRATE_SET_AUTHORITY,
@@ -592,10 +592,7 @@ fn construct_product_manifest(arguments: &ManifestBuildArgs) -> Result<Vec<u8>> 
             product: arguments.product.clone(),
             accepted_manifest_schemas: manifest_policy::accepted_schemas(&arguments.product),
             target: selected_target,
-            artifact_url: ArtifactUrlPolicy::GitHubRelease {
-                owner: "FutureDevGuys".into(),
-                repository: "dev-tools".into(),
-            },
+            artifact_url: product_artifact_url_policy(),
             require_source_commit: true,
             engine_protocol: 1,
         },
@@ -1925,10 +1922,7 @@ fn verify_release_set(arguments: SetVerifyArgs) -> Result<()> {
             product: arguments.product.clone(),
             accepted_manifest_schemas: manifest_policy::accepted_schemas(&arguments.product),
             target: selected_target.clone(),
-            artifact_url: ArtifactUrlPolicy::GitHubRelease {
-                owner: "FutureDevGuys".into(),
-                repository: "dev-tools".into(),
-            },
+            artifact_url: product_artifact_url_policy(),
             require_source_commit: true,
             engine_protocol: 1,
         },

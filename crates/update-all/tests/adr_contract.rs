@@ -51,6 +51,11 @@ fn update_all_adrs_have_valid_lifecycle_sections_and_regression_contracts() {
     let mut rust_sources = String::new();
     collect_rust_sources(&manifest_dir.join("src"), &mut rust_sources);
     collect_rust_sources(&manifest_dir.join("tests"), &mut rust_sources);
+    // Behavior shared with other products is tested beside its one implementation.
+    collect_rust_sources(
+        &manifest_dir.join("../dev-tools-release/tests"),
+        &mut rust_sources,
+    );
 
     let mut numbers = BTreeSet::new();
     for (index, path) in records.iter().enumerate() {

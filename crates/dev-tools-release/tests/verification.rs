@@ -2,8 +2,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use dev_tools_release::{
     accept_verified_release, build_signed_envelope, build_unsigned_crate_set,
-    build_unsigned_product_manifest, build_unsigned_root_document, fetch_https, read_release_index,
-    release_key_id, root_key_id, select_stable_release_assets,
+    build_unsigned_product_manifest, build_unsigned_root_document, fetch_https,
+    latest_product_release, release_key_id, root_key_id, select_stable_release_assets,
     select_stable_release_assets_with_fallback, validate_unsigned_product_manifest,
     validate_unsigned_release_document, verify_artifact_bytes, verify_crate_package_bytes,
     verify_crate_set_metadata, verify_release_bytes, verify_release_metadata, ArtifactUrlPolicy,
@@ -748,13 +748,13 @@ fn release_page(tags: &[&str], notes: &str) -> Vec<u8> {
 }
 
 #[test]
-fn release_lists_of_any_length_select_the_newest_release() {
+fn the_newest_product_release_is_found_in_a_list_of_any_length() {
     // Two releases fill a page here, and the product's only release is on the
     // second one. Each page is larger than the signed-metadata bound.
     let notes = "n".repeat(600 * 1024);
     let first = "https://api.github.com/repos/example/tools/releases?per_page=2";
     let mut requested = Vec::new();
-    let index = read_release_index(first, |url, limit| {
+    let selected = latest_product_release("product", Some(first), |url, limit| {
         requested.push(url.to_owned());
         let page = if url == first {
             release_page(&["other/v9.0.0", "other/v8.0.0"], &notes)
@@ -766,23 +766,44 @@ fn release_lists_of_any_length_select_the_newest_release() {
     })
     .unwrap();
     assert_eq!(requested, [first.to_owned(), format!("{first}&page=2")]);
-
-    let selected = select_stable_release_assets(
-        &index,
-        "product",
-        "dev-tools-root.json",
-        "product-stable.json",
-    )
-    .unwrap();
     assert_eq!(selected.version.to_string(), "1.2.3");
     assert_eq!(selected.root_url, "https://github.com/root/product/v1.2.3");
 }
 
 #[test]
+fn the_published_list_is_used_and_a_release_listed_without_assets_stays_the_newest() {
+    let list = serde_json::to_vec(&json!([
+        {"tag_name": "dev-cache/v0.1.10", "draft": false, "prerelease": false, "assets": []},
+        {"tag_name": "dev-cache/v9.0.0", "draft": true, "prerelease": false, "assets": []},
+        {"tag_name": "dev-cache/v8.0.0", "draft": false, "prerelease": true, "assets": []},
+        {"tag_name": "update-all/v7.0.0", "draft": false, "prerelease": false, "assets": []},
+        {"tag_name": "dev-cache/v0.1.9", "draft": false, "prerelease": false, "assets": [
+            {"name": "dev-tools-root.json", "browser_download_url": "https://github.com/old-root"},
+            {"name": "dev-cache-stable.json", "browser_download_url": "https://github.com/old-manifest"}
+        ]}
+    ]))
+    .unwrap();
+    let mut requested = Vec::new();
+    let selected = latest_product_release("dev-cache", None, |url, _| {
+        requested.push(url.to_owned());
+        Ok(list.clone())
+    })
+    .unwrap();
+    assert_eq!(
+        requested,
+        ["https://api.github.com/repos/FutureDevGuys/dev-tools/releases?per_page=100"]
+    );
+    assert_eq!(selected.version.to_string(), "0.1.10");
+    assert_eq!(selected.root_url, "https://github.com/FutureDevGuys/dev-tools/releases/download/dev-cache%2Fv0.1.10/dev-tools-root.json");
+    assert_eq!(selected.manifest_url, "https://github.com/FutureDevGuys/dev-tools/releases/download/dev-cache%2Fv0.1.10/dev-cache-stable.json");
+}
+
+#[test]
 fn a_release_list_that_never_ends_is_refused() {
     let page = release_page(&["product/v1.2.3"], "");
-    assert!(read_release_index(
-        "https://api.github.com/repos/example/tools/releases?per_page=1",
+    assert!(latest_product_release(
+        "product",
+        Some("https://api.github.com/repos/example/tools/releases?per_page=1"),
         |_, _| Ok(page.clone()),
     )
     .is_err());

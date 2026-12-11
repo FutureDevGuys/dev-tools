@@ -3,7 +3,7 @@ use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 #[cfg(test)]
 use base64::Engine as _;
-use dev_tools_release::{ArtifactUrlPolicy, ReleaseAuthority, ReleaseBundle};
+use dev_tools_release::{product_artifact_url_policy, ReleaseAuthority, ReleaseBundle};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use sha2::{Digest, Sha256};
@@ -147,10 +147,7 @@ fn verify_release_documents(
                 "dev-auth-product-v2".into(),
             ],
             target: target.into(),
-            artifact_url: ArtifactUrlPolicy::GitHubRelease {
-                owner: "FutureDevGuys".into(),
-                repository: "dev-tools".into(),
-            },
+            artifact_url: product_artifact_url_policy(),
             require_source_commit: true,
             engine_protocol: 1,
         },

@@ -13,9 +13,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod https;
+mod product_releases;
 mod stream;
 pub use https::{
     canonical_https_host, probe_https_location, resolve_https_reference, HttpsAdmissionFailure,
+};
+pub use product_releases::{
+    latest_product_release, product_artifact_url_policy, product_https_policy,
+    PRODUCT_DOWNLOAD_BASE,
 };
 pub use stream::{fetch_artifact_to_staging, ArtifactTransferError, ArtifactTransferErrorKind};
 
@@ -24,8 +29,6 @@ use dev_tools_installation::{
 };
 
 const METADATA_LIMIT: usize = 512 * 1024;
-const RELEASE_PAGE_LIMIT: u64 = 4 * 1024 * 1024;
-const RELEASE_PAGE_COUNT_LIMIT: u32 = 100;
 const RELEASE_INDEX_LIMIT: usize = 64 * 1024 * 1024;
 const ARTIFACT_LIMIT: usize = 256 * 1024 * 1024;
 const MAX_MANIFEST_ARTIFACTS: usize = 16;
@@ -1107,48 +1110,6 @@ pub fn verify_artifact_bytes(verified: &VerifiedRelease, artifact: &[u8]) -> Res
         bail!("release artifact does not match the signed manifest");
     }
     Ok(())
-}
-
-/// Read a complete GitHub release list, however many releases it holds.
-///
-/// `fetch_page` receives each page's URL and size bound. The first page uses
-/// `releases_url` unchanged, so its `per_page` also decides when a page is the
-/// last one. The result is one release index for the selection functions below.
-pub fn read_release_index(
-    releases_url: &str,
-    mut fetch_page: impl FnMut(&str, u64) -> Result<Vec<u8>>,
-) -> Result<Vec<u8>> {
-    // GitHub returns 30 releases when a URL does not choose a page size.
-    const DEFAULT_PAGE_SIZE: usize = 30;
-
-    let mut releases: Vec<serde_json::Value> = Vec::new();
-    let mut total_bytes = 0_usize;
-    let mut page_url = releases_url.to_owned();
-    for page in 1..=RELEASE_PAGE_COUNT_LIMIT {
-        let bytes = fetch_page(&page_url, RELEASE_PAGE_LIMIT)?;
-        total_bytes = total_bytes.saturating_add(bytes.len());
-        if total_bytes > RELEASE_INDEX_LIMIT {
-            bail!("release index exceeds its public size contract");
-        }
-        let mut entries: Vec<serde_json::Value> =
-            serde_json::from_slice(&bytes).context("parse stable release index")?;
-        let count = entries.len();
-        releases.append(&mut entries);
-
-        let mut next = url::Url::parse(releases_url).context("parse release index URL")?;
-        let page_size = next
-            .query_pairs()
-            .find(|(name, _)| name == "per_page")
-            .and_then(|(_, value)| value.parse().ok())
-            .unwrap_or(DEFAULT_PAGE_SIZE);
-        if count < page_size || count == 0 {
-            return serde_json::to_vec(&releases).context("encode stable release index");
-        }
-        next.query_pairs_mut()
-            .append_pair("page", &(page + 1).to_string());
-        page_url = next.into();
-    }
-    bail!("release index has too many pages")
 }
 
 pub fn select_stable_release_assets(
