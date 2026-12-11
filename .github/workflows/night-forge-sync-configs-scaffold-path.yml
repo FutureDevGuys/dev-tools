@@ -1,0 +1,79 @@
+# Verification branch only. This workflow is not part of the product patch.
+name: Sync Configs custom scaffold paths
+on:
+  push:
+    branches:
+      - night-forge/proof-sync-configs-scaffold-path
+permissions:
+  contents: read
+jobs:
+  scaffold:
+    if: github.repository == 'FutureDevGuys/dev-tools' && github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      RUSTUP_DIST_SERVER: https://static.rust-lang.org
+      BASE: 6231e3fdc2679bffa80fb4f7b9405803567d7bf9
+      PRODUCT: 5755988bd566b95e18ab18a2994cf0e803c789d4
+      PRODUCT_TREE: cb980d3c1affaf44d5a9404523711f15bbe66f9f
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify exact source and toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$PRODUCT"
+          test "$(git rev-parse "$PRODUCT^")" = "$BASE"
+          test "$(git rev-parse "$PRODUCT^{tree}")" = "$PRODUCT_TREE"
+          test "$(git diff --name-only "$PRODUCT" HEAD)" = '.github/workflows/night-forge-sync-configs-scaffold-path.yml'
+          pin=1.100.1
+          matches() {
+            local r c
+            r=$(rustup run "$1" rustc --version) || return 1
+            c=$(rustup run "$1" cargo --version) || return 1
+            [[ "$r" == "rustc $pin "* && "$c" == "cargo $pin "* ]]
+          }
+          if matches stable 2>/dev/null; then
+            selected=stable
+          else
+            selected="$pin"
+            matches "$selected" 2>/dev/null || rustup toolchain install "$selected" --profile minimal --no-self-update
+          fi
+          matches "$selected"
+          rustup run "$selected" rustc --version
+          rustup run "$selected" cargo --version
+          printf 'RUSTUP_TOOLCHAIN=%s\nCARGO_TARGET_DIR=%s/sync-configs-target\n' "$selected" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Reproduce both failures and preserve plain-name control
+        shell: bash
+        run: |
+          set -euo pipefail
+          src=crates/sync-configs/src/scaffold.rs
+          trap 'git restore --source="$PRODUCT" --worktree -- "$src"' EXIT
+          git show "$BASE:$src" > "$src"
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+          status=0
+          cargo test --locked --offline -p sync-configs --test cli_contracts init_loads_created_entries_dir -- --test-threads=1 > "$RUNNER_TEMP/scaffold-red.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/scaffold-red.txt"
+          test "$status" -ne 0
+          grep -F 'init_loads_created_entries_dir_for_plain_manifest_name ... ok' "$RUNNER_TEMP/scaffold-red.txt"
+          grep -F 'init_loads_created_entries_dir_for_manifest_name_with_hash ... FAILED' "$RUNNER_TEMP/scaffold-red.txt"
+          grep -F 'init_loads_created_entries_dir_for_manifest_name_with_colon ... FAILED' "$RUNNER_TEMP/scaffold-red.txt"
+          grep -F '1 passed; 2 failed; 0 ignored' "$RUNNER_TEMP/scaffold-red.txt"
+      - name: Test exact candidate and full Sync Configs package
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code "$PRODUCT" -- crates/sync-configs
+          git diff --check "$BASE" "$PRODUCT"
+          cargo fmt --all -- --check
+          cargo test --locked --offline -p sync-configs --test cli_contracts init_loads_created_entries_dir -- --test-threads=1 | tee "$RUNNER_TEMP/scaffold-green.txt"
+          grep -F '3 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/scaffold-green.txt"
+          cargo test --locked --offline -p sync-configs -- --test-threads=2
