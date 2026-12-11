@@ -64,18 +64,7 @@ impl Alias {
         match target {
             Link::Absent => fs::remove_file(&self.path)
                 .with_context(|| format!("remove launcher {}", self.path.display()))?,
-            Link::To(executable) => {
-                let temporary = self
-                    .path
-                    .with_extension(format!("new-{}", std::process::id()));
-                std::os::unix::fs::symlink(executable, &temporary)
-                    .with_context(|| format!("stage launcher {}", self.path.display()))?;
-                if let Err(error) = fs::rename(&temporary, &self.path) {
-                    let _ = fs::remove_file(&temporary);
-                    return Err(error)
-                        .with_context(|| format!("install launcher {}", self.path.display()));
-                }
-            }
+            Link::To(executable) => crate::setup::replace_launcher_link(&self.path, executable)?,
         }
         if let Some(parent) = self.path.parent() {
             fs::File::open(parent)
@@ -90,19 +79,14 @@ impl Alias {
 /// the component is transparent, like the sudoers rule, and otherwise none.
 pub(super) fn desired(plan: &SetupPlanV3) -> Link {
     if plan.intent.activation == Activation::Transparent {
-        Link::To(release_executable(&plan.installation))
+        Link::To(
+            plan.installation
+                .paths
+                .versioned_binary(&plan.installation.request.version),
+        )
     } else {
         Link::Absent
     }
-}
-
-pub(super) fn release_executable(installation: &SetupPlan) -> PathBuf {
-    installation
-        .paths
-        .data_root
-        .join("versions")
-        .join(&installation.request.version)
-        .join("dev-auth")
 }
 
 /// The identity of a link target, as the grant payload records it.

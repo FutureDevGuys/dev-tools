@@ -65,7 +65,9 @@ fn payload_with_library(
     if library.is_empty() || library.len() as u64 > LIBRARY_LIMIT {
         bail!("privilege setup requires the source-matched embedded native sudo payload");
     }
-    let executable = alias::release_executable(installation);
+    let executable = installation
+        .paths
+        .versioned_binary(&installation.request.version);
     Ok(BTreeMap::from([
         ("library".into(), identity(library)),
         ("service".into(), identity(assets::SERVICE.as_bytes())),
@@ -800,7 +802,10 @@ fn validate_existing_component(
         };
         if entry.kind == "grant_sudo_rs" {
             let recorded = alias::recorded(previous.as_ref());
-            if !alias::owned(meta, &alias::release_executable(installation), &recorded) {
+            let executable = installation
+                .paths
+                .versioned_binary(&installation.request.version);
+            if !alias::owned(meta, &executable, &recorded) {
                 bail!(
                     "refusing to replace an unowned launcher: {}",
                     entry.path.display()
