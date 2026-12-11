@@ -565,7 +565,13 @@ fn dry_run_reports_no_selected_entries_without_writing() {
             .env_clear()
             .env("HOME", root.path().join("home"))
             .env("USERPROFILE", root.path().join("home"))
-            .args(["--dry-run", "--no-color", "--log-style", "off", "--log-root"])
+            .args([
+                "--dry-run",
+                "--no-color",
+                "--log-style",
+                "off",
+                "--log-root",
+            ])
             .arg(&log_root)
             .arg("--config")
             .arg(manifest);
@@ -598,10 +604,15 @@ fn dry_run_reports_no_selected_entries_without_writing() {
     assert!(!log_root.exists());
     assert_eq!(mtimes(), original_mtimes);
     for (path, contents) in fixtures {
-        assert_eq!(fs::read_to_string(path).expect("preserved fixture"), contents);
+        assert_eq!(
+            fs::read_to_string(path).expect("preserved fixture"),
+            contents
+        );
     }
     assert_eq!(
-        fs::read_dir(root.path()).expect("fixture directory").count(),
+        fs::read_dir(root.path())
+            .expect("fixture directory")
+            .count(),
         fixtures.len(),
     );
 }
