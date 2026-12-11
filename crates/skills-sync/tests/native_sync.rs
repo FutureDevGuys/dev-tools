@@ -187,6 +187,32 @@ fn sync_updates_installed_tracking_restores_missing_and_preserves_other_owners()
 }
 
 #[test]
+fn sync_verbose_json_keeps_provider_progress_off_stdout() {
+    const PROGRESS: &str = "Synthetic provider restore progress";
+    let fixture = Fixture::new();
+    fixture.lock(&["missing"]);
+    fs::write(fixture.home().join("restore-progress"), PROGRESS).unwrap();
+
+    let preview = fixture.payload(&["sync", "--verbose", "--dry-run"]);
+    assert_eq!(preview["applied"], json!([]));
+    assert!(!fixture.calls().contains("\"add\""));
+
+    let output = fixture.run(&["sync", "--verbose"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!("verbose JSON stdout must contain exactly one JSON document: {error}; {stdout}")
+    });
+    assert_eq!(report["command"], "sync");
+    assert_eq!(report["applied"][0]["reason"], "restore");
+    assert_eq!(report["applied"][0]["skills"], json!(["missing"]));
+    assert!(!stdout.contains(PROGRESS), "{stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.lines().any(|line| line == PROGRESS), "{stderr}");
+    assert!(fixture.calls().contains("\"add\""));
+}
+
+#[test]
 fn failed_update_stops_before_restore_or_link_mutation() {
     let fixture = Fixture::new();
     fixture.lock(&["tracked", "missing"]);

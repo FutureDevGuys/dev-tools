@@ -1965,7 +1965,11 @@ impl App {
                 command: planned.command,
             });
             if !self.options.quiet && self.options.verbose && !output.stdout.is_empty() {
-                print!("{}", output.stdout);
+                if self.options.json_output {
+                    eprint!("{}", output.stdout);
+                } else {
+                    print!("{}", output.stdout);
+                }
             }
         }
         let repairs = self.payload.planned_agent_repairs.clone();

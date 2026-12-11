@@ -88,6 +88,9 @@ fn main() {
                     std::os::unix::fs::symlink(&path, &link).unwrap();
                 }
             }
+            if let Ok(progress) = fs::read_to_string(home.join("restore-progress")) {
+                println!("{progress}");
+            }
         }
         _ => std::process::exit(9),
     }
