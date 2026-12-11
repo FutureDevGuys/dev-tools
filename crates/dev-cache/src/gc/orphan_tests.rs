@@ -169,7 +169,7 @@ fn compound_recovery_restores_every_uncommitted_member() {
     for staged_count in [1, 2] {
         let (_temp, root, _policy, action, _evidence) = admitted_fixture();
         let (journal, path) = stage(&root, &action, staged_count, false);
-        super::super::recover_trash(&root).unwrap();
+        recover(&root).unwrap();
         for original in &journal.original_paths {
             assert!(original.is_dir());
         }
@@ -182,7 +182,7 @@ fn compound_recovery_restores_every_uncommitted_member() {
 fn committed_compound_recovery_finishes_without_recreating_owner() {
     let (_temp, root, _policy, action, _evidence) = admitted_fixture();
     let (journal, path) = stage(&root, &action, 2, true);
-    super::super::recover_trash(&root).unwrap();
+    recover(&root).unwrap();
     for original in &journal.original_paths {
         assert!(!original.exists());
     }
@@ -196,20 +196,19 @@ fn committed_compound_recovery_finishes_without_recreating_owner() {
 }
 
 #[test]
-fn rollback_conflict_keeps_journal_and_original_staged_bytes() {
+fn rollback_keeps_a_rebuilt_entry_and_drops_its_older_staged_copy() {
     let (_temp, root, _policy, action, _evidence) = admitted_fixture();
     let (journal, path) = stage(&root, &action, 2, false);
     let conflict = journal.original_paths.last().unwrap();
     fs::create_dir(conflict).unwrap();
     fs::write(conflict.join("replacement"), b"new owner").unwrap();
-    assert!(super::super::recover_trash(&root).is_err());
+    recover(&root).unwrap();
     assert_eq!(
         fs::read(conflict.join("replacement")).unwrap(),
         b"new owner"
     );
-    assert!(path.is_file());
-    assert!(journal.trash_path.join("0").is_dir());
-    assert!(journal.trash_path.join("1").is_dir());
+    assert!(journal.original_paths[0].is_dir());
+    assert!(!journal.trash_path.exists() && !path.exists());
 }
 
 fn stage(
@@ -238,4 +237,10 @@ fn stage(
     let path = root.control().join("gc-journal").join(format!("{id}.json"));
     write_json_atomic(&path, &journal).unwrap();
     (journal, path)
+}
+
+fn recover(root: &RootHandle) -> Result<(), String> {
+    let mut failures = Vec::new();
+    super::super::recover_trash(root, &mut failures).map_err(|error| format!("{error:#}"))?;
+    failures.pop().map_or(Ok(()), |failure| Err(failure.error))
 }

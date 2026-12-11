@@ -235,7 +235,7 @@ fn compiler_probe_does_not_scan_unrelated_cache_tree_when_strace_is_available() 
 
 #[cfg(target_os = "linux")]
 #[test]
-fn interval_skipped_maintenance_without_size_cap_does_not_scan_cache_tree() {
+fn recently_measured_cache_is_not_scanned_again_by_the_next_command() {
     if !std::path::Path::new("/usr/bin/strace").is_file() {
         return;
     }
@@ -260,6 +260,11 @@ fn interval_skipped_maintenance_without_size_cap_does_not_scan_cache_tree() {
         .unwrap(),
     )
     .unwrap();
+    fs::write(
+        fixture.root.control().join("last-size-check.json"),
+        serde_json::to_vec(&serde_json::json!({"checked_unix": now, "took_ms": 1})).unwrap(),
+    )
+    .unwrap();
     let trace = fixture.project.join("npm-file-trace");
     Command::new("/usr/bin/strace")
         .env_clear()
@@ -278,14 +283,14 @@ fn interval_skipped_maintenance_without_size_cap_does_not_scan_cache_tree() {
         !fs::read_to_string(trace)
             .unwrap()
             .contains(unrelated.to_str().unwrap()),
-        "interval-skipped maintenance without a size cap walked unrelated cache data"
+        "a command walked unrelated cache data that was measured moments ago"
     );
 }
 
 #[test]
 fn pressure_detection_preserves_free_space_and_size_thresholds() {
     let fixture = Fixture::new();
-    fixture.unrelated_tree(1);
+    fs::write(fixture.root.shared().join("payload"), b"payload").unwrap();
     let mut policy = Config::default().gc;
     policy.min_free_bytes = 0;
     policy.max_bytes = None;

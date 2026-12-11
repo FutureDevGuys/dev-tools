@@ -1,7 +1,8 @@
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -12,7 +13,9 @@ use walkdir::WalkDir;
 use crate::artifacts::{self, ArtifactRecord};
 use crate::cargo_intercept;
 use crate::config::GcConfig;
-use crate::lease::{active_resource_ids, observe_active_resource_ids, RootLease};
+use crate::lease::{
+    active_resource_ids, observe_active_resource_ids, CollectorLock, EntryClaim, RootLease,
+};
 use crate::repository::{
     classify_identity_record, current_identity_record, records_describe_same_workspace,
     scan_identity_issues, validate_identity_record, IdentityDisposition, IdentityIssue,
@@ -20,7 +23,7 @@ use crate::repository::{
 };
 use crate::resources::{self, CleanupStrategy, ResourceKind, ResourceRecord};
 use crate::root::RootHandle;
-use crate::util::{directory_size, now_unix, write_json_atomic};
+use crate::util::{now_unix, sweep_interrupted_writes, write_json_atomic};
 
 mod orphan;
 
@@ -74,7 +77,10 @@ pub struct GcReport {
     pub free_after: u64,
     pub target_free_bytes: u64,
     pub target_shortfall_bytes: u64,
+    pub size_limit_bytes: u64,
     pub size_limit_shortfall_bytes: u64,
+    /// Cache the running commands hold, which no collection can remove.
+    pub in_use_bytes: u64,
     pub actions: Vec<GcAction>,
     pub abstentions: Vec<GcAbstention>,
     pub failures: Vec<GcFailure>,
@@ -111,17 +117,26 @@ struct TrashJournal {
     created_unix: u64,
 }
 
-struct NativeOutput {
-    status: ExitStatus,
-    stderr: Vec<u8>,
+/// Whether the volume is below its free-space minimum. Cheap: one filesystem call.
+pub fn free_space_short(root: &RootHandle, policy: &GcConfig) -> Result<bool> {
+    Ok(fs2::available_space(&root.root)? < policy.min_free_bytes)
+}
+
+/// Whether another process is collecting right now.
+pub(crate) fn collection_running(root: &RootHandle) -> bool {
+    CollectorLock::try_new(root).is_ok_and(|lock| lock.is_none())
+}
+
+/// Whether the cache has outgrown its limit. Walks the whole cache.
+pub fn size_limit_exceeded(root: &RootHandle, policy: &GcConfig) -> Result<bool> {
+    let disposable = crate::space::measure_paths_with_progress(root, &[], |_| {})
+        .map_err(anyhow::Error::msg)?
+        .disposable;
+    Ok(disposable > policy.size_limit(fs2::total_space(&root.root)?))
 }
 
 pub fn pressure_needed(root: &RootHandle, policy: &GcConfig) -> Result<bool> {
-    let free = fs2::available_space(&root.root)?;
-    Ok(free < policy.min_free_bytes
-        || policy
-            .max_bytes
-            .is_some_and(|limit| directory_size(&root.platform_root) > limit))
+    Ok(free_space_short(root, policy)? || size_limit_exceeded(root, policy)?)
 }
 
 pub fn maintenance_status(root: &RootHandle) -> Result<MaintenanceStatus> {
@@ -171,21 +186,63 @@ pub(crate) fn collect_with_progress(
     apply: bool,
     mut progress: impl FnMut(u64),
 ) -> Result<GcReport> {
-    let _lease = if apply {
-        RootLease::exclusive(root)?
-    } else {
-        RootLease::shared_read_only(root)?
-    };
+    let mut coordination = Coordination::try_new(root, apply)?
+        .context("cache root is busy with another collection or a root-wide operation")?;
     collect_with_lease(
         root,
         policy,
         artifact_stale_after_days,
         overrides,
-        apply,
+        &mut coordination,
         &mut progress,
     )
 }
 
+/// What one collection holds. An applied collection shares the root with
+/// running commands, so it never waits for them to finish and they never fail
+/// because of it; entry claims decide what it may remove.
+struct Coordination {
+    root: Option<RootLease>,
+    collector: Option<CollectorLock>,
+}
+
+impl Coordination {
+    fn try_new(root: &RootHandle, apply: bool) -> Result<Option<Self>> {
+        if !apply {
+            return Ok(RootLease::try_shared_read_only(root)?.map(|lease| Self {
+                root: Some(lease),
+                collector: None,
+            }));
+        }
+        let Some(lease) = RootLease::try_shared(root, "gc")? else {
+            return Ok(None);
+        };
+        // Bookkeeping needs a little room even on a completely full volume.
+        spend_reserve(root);
+        let Some(collector) = CollectorLock::try_new(root)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            root: Some(lease),
+            collector: Some(collector),
+        }))
+    }
+
+    /// Run a root-wide step if no command is using the root, else `None`.
+    fn exclusively<T>(
+        &mut self,
+        root: &RootHandle,
+        step: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        self.root = None;
+        let result = RootLease::try_exclusive(root)?.map(|_lease| step());
+        self.root = Some(RootLease::shared(root, "gc")?);
+        result.transpose()
+    }
+}
+
+/// Collect unless another collection or a root-wide operation is under way.
+/// Running commands do not prevent it.
 pub fn collect_if_idle(
     root: &RootHandle,
     policy: &GcConfig,
@@ -193,12 +250,7 @@ pub fn collect_if_idle(
     overrides: &GcOverrides,
     apply: bool,
 ) -> Result<Option<GcReport>> {
-    let lease = if apply {
-        RootLease::try_exclusive(root)?
-    } else {
-        RootLease::try_shared_read_only(root)?
-    };
-    let Some(_lease) = lease else {
+    let Some(mut coordination) = Coordination::try_new(root, apply)? else {
         return Ok(None);
     };
     collect_with_lease(
@@ -206,7 +258,7 @@ pub fn collect_if_idle(
         policy,
         artifact_stale_after_days,
         overrides,
-        apply,
+        &mut coordination,
         &mut |_| {},
     )
     .map(Some)
@@ -217,12 +269,20 @@ fn collect_with_lease(
     policy: &GcConfig,
     artifact_stale_after_days: u64,
     overrides: &GcOverrides,
-    apply: bool,
+    coordination: &mut Coordination,
     progress: &mut dyn FnMut(u64),
 ) -> Result<GcReport> {
     progress(0);
+    let apply = coordination.collector.is_some();
+    let mut failures = Vec::new();
+    crate::space::validate_root(root)
+        .map_err(anyhow::Error::msg)
+        .context("cache root is not safe to collect")?;
     if apply {
-        recover_trash(root)?;
+        recover_trash(root, &mut failures)?;
+        for directory in ["leases", "resources"] {
+            sweep_interrupted_writes(&root.control().join(directory))?;
+        }
     }
     let free_before = fs2::available_space(&root.root)?;
     let stale_days = overrides
@@ -232,7 +292,10 @@ fn collect_with_lease(
     let target_free = overrides
         .target_free_bytes
         .unwrap_or(policy.target_free_bytes);
-    let max_bytes = overrides.max_bytes.or(policy.max_bytes);
+    let size_limit = match overrides.max_bytes {
+        Some(limit) => limit,
+        None => policy.size_limit(fs2::total_space(&root.root)?),
+    };
     let now = now_unix();
     let active_resource_ids = if apply {
         active_resource_ids(root)?
@@ -275,8 +338,15 @@ fn collect_with_lease(
         &mut abstentions,
     );
     remove_nested_actions(&mut actions);
-    let bytes_before = measure_action_sizes(root, &mut actions, progress)?;
-    let pressure = free_before < min_free || max_bytes.is_some_and(|limit| bytes_before > limit);
+    let (bytes_before, in_use_bytes) =
+        measure_action_sizes(root, &mut actions, &active_paths, progress).map_err(|error| {
+            // What recovery could not read is usually why measuring fails.
+            failures
+                .iter()
+                .fold(error, |error, failure| error.context(failure.error.clone()))
+        })?;
+    let space_short = free_before < min_free;
+    let oversized = bytes_before > size_limit;
     actions.sort_by(|left, right| {
         action_age_rank(left)
             .cmp(&action_age_rank(right))
@@ -284,66 +354,86 @@ fn collect_with_lease(
             .then(left.resource_id.cmp(&right.resource_id))
             .then(left.path.cmp(&right.path))
     });
-    if pressure {
-        let needed_for_free = target_free.saturating_sub(free_before);
-        let needed_for_size = max_bytes
-            .map(|limit| bytes_before.saturating_sub(limit))
-            .unwrap_or(0);
-        let needed = needed_for_free.max(needed_for_size);
-        let mut selected = 0_u64;
-        let mut retained = Vec::with_capacity(actions.len());
-        for action in actions {
-            if action.reason == "pressure" && selected >= needed {
-                continue;
-            }
+    // Oldest first, until the targets are met. Entries used recently go only
+    // while the volume itself is nearly full.
+    let needed_for_free = if space_short {
+        target_free.saturating_sub(free_before)
+    } else {
+        0
+    };
+    let needed_for_size = if oversized {
+        // Leave a margin, so the next command does not start another pass.
+        bytes_before - (size_limit - size_limit / 10)
+    } else {
+        0
+    };
+    let needed = needed_for_free.max(needed_for_size);
+    let floor = GcConfig::critical_free_bytes(min_free, fs2::total_space(&root.root)?);
+    let critical = if free_before < floor {
+        // Clear past the floor, or the next command starts right at it.
+        (2 * floor).saturating_sub(free_before)
+    } else {
+        0
+    };
+    let mut selected = 0_u64;
+    let mut retained = Vec::with_capacity(actions.len());
+    for action in actions {
+        let wanted = match action.reason.as_str() {
+            "pressure" => selected < needed,
+            "critical-pressure" => selected < critical,
+            _ => true,
+        };
+        if wanted {
             selected = selected
                 .checked_add(action.bytes)
                 .context("selected cache bytes overflow")?;
             retained.push(action);
         }
-        actions = retained;
-    } else {
-        actions.retain(|action| action.reason != "pressure");
     }
+    actions = retained;
     let mut work_remaining = false;
     if let Some(limit) = overrides.max_actions {
         work_remaining = actions.len() > limit;
         actions.truncate(limit);
     }
     let bytes_selected = selected_bytes(&actions)?;
-    let mut failures = Vec::new();
     if apply {
+        let planned = records
+            .iter()
+            .map(|record| (record.resource_id.as_str(), record))
+            .collect::<HashMap<_, _>>();
+        let context = ApplyContext {
+            root,
+            policy,
+            planned: &planned,
+            orphans: &orphan_groups,
+        };
         for action in &actions {
-            let result = if action.kind == orphan::ACTION_KIND {
-                orphan::apply(
-                    root,
-                    policy,
-                    action,
-                    orphan_groups
-                        .get(&action.path)
-                        .context("missing current orphan admission")?,
-                )
-            } else {
-                apply_action(root, action)
-            };
-            if let Err(error) = result {
-                failures.push(GcFailure {
+            match context.apply(action, coordination) {
+                Ok(None) => {}
+                Ok(Some(reason)) => abstentions.push(GcAbstention {
+                    resource_id: action.resource_id.clone(),
+                    path: action.path.clone(),
+                    reason: reason.to_owned(),
+                }),
+                Err(error) => failures.push(GcFailure {
                     resource_id: action.resource_id.clone(),
                     path: action.path.clone(),
                     phase: "apply".to_owned(),
                     error: format!("{error:#}"),
-                });
+                }),
             }
         }
+        keep_reserve(root);
     }
     let free_after = fs2::available_space(&root.root)?;
     // A preview never reclaims bytes. Reuse its initial observation rather than
     // scanning the whole domain again or attributing concurrent work to GC.
     let bytes_after = if apply {
-        crate::space::measure_paths_with_progress(root, &[], progress)
+        let measurement = crate::space::measure_paths_with_progress(root, &[], progress)
             .map_err(anyhow::Error::msg)
-            .context("observe cache size after applied collection; actions may already have changed cache state")?
-            .total
+            .context("observe cache size after applied collection; actions may already have changed cache state")?;
+        measurement.disposable
     } else {
         bytes_before
     };
@@ -352,15 +442,14 @@ fn collect_with_lease(
     } else {
         0
     };
-    let target_shortfall_bytes = if pressure {
+    let target_shortfall_bytes = if space_short {
         target_free.saturating_sub(free_after)
     } else {
         0
     };
-    let size_limit_shortfall_bytes = max_bytes
-        .map(|limit| bytes_after.saturating_sub(limit))
-        .unwrap_or(0);
-    let trash_backlog = trash_backlog(root)?;
+    let size_limit_shortfall_bytes = bytes_after.saturating_sub(size_limit);
+    // Trash that cannot be listed is certainly not cleared.
+    let trash_backlog = trash_backlog(root).unwrap_or(1);
     Ok(GcReport {
         applied: apply,
         complete: failures.is_empty() && trash_backlog == 0 && !work_remaining,
@@ -371,12 +460,42 @@ fn collect_with_lease(
         free_after,
         target_free_bytes: target_free,
         target_shortfall_bytes,
+        size_limit_bytes: size_limit,
         size_limit_shortfall_bytes,
+        in_use_bytes,
         actions,
         abstentions,
         failures,
         trash_backlog,
     })
+}
+
+/// Room for the records a collection writes before it has freed anything.
+const RESERVE_BYTES: u64 = 1024 * 1024;
+
+fn reserve_path(root: &RootHandle) -> PathBuf {
+    root.control().join("gc-reserve")
+}
+
+fn spend_reserve(root: &RootHandle) {
+    if fs2::available_space(&root.root).is_ok_and(|free| free < RESERVE_BYTES) {
+        let _ = fs::remove_file(reserve_path(root));
+        // A root filled before it had a reserve still has this record, which
+        // the collection writes again at its end.
+        let _ = fs::remove_file(root.control().join("last-automatic-gc.json"));
+    }
+}
+
+/// Best effort: a collection works without the reserve unless the volume is
+/// completely full.
+fn keep_reserve(root: &RootHandle) {
+    let path = reserve_path(root);
+    if fs::symlink_metadata(&path).is_err()
+        && fs2::available_space(&root.root).is_ok_and(|free| free > 64 * RESERVE_BYTES)
+        && fs::write(&path, vec![0xA5; RESERVE_BYTES as usize]).is_err()
+    {
+        let _ = fs::remove_file(&path);
+    }
 }
 
 fn measured_action(action: &GcAction) -> bool {
@@ -388,12 +507,19 @@ fn measured_action(action: &GcAction) -> bool {
 fn measure_action_sizes(
     root: &RootHandle,
     actions: &mut [GcAction],
+    active_paths: &[PathBuf],
     progress: &mut dyn FnMut(u64),
-) -> Result<u64> {
+) -> Result<(u64, u64)> {
+    let in_use = active_paths
+        .iter()
+        .filter(|path| path.is_dir())
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
     let paths = actions
         .iter()
         .filter(|action| measured_action(action))
         .flat_map(|action| measured_paths(action).iter().cloned())
+        .chain(in_use.iter().cloned())
         .collect::<Vec<_>>();
     let measurement = crate::space::measure_paths_with_progress(root, &paths, progress)
         .map_err(anyhow::Error::msg)
@@ -412,7 +538,18 @@ fn measure_action_sizes(
                     .context("compound cache size overflow")
             })?;
     }
-    Ok(measurement.total)
+    // An entry inside another entry in use is already part of its size.
+    let in_use_bytes = in_use
+        .iter()
+        .filter(|path| {
+            !path
+                .ancestors()
+                .skip(1)
+                .any(|parent| in_use.contains(parent))
+        })
+        .map(|path| measurement.paths[path])
+        .sum();
+    Ok((measurement.disposable, in_use_bytes))
 }
 
 fn measured_paths(action: &GcAction) -> &[PathBuf] {
@@ -513,7 +650,7 @@ fn resource_actions(
         } else if age >= policy.pressure_min_age_hours.saturating_mul(3_600) {
             "pressure"
         } else {
-            continue;
+            "critical-pressure"
         };
         actions.push(GcAction {
             kind: format!("{:?}", record.kind).to_lowercase(),
@@ -547,7 +684,18 @@ fn repository_actions(
         if !prefix.file_type()?.is_dir() {
             continue;
         }
-        for entry in fs::read_dir(prefix.path())? {
+        let entries = match fs::read_dir(prefix.path()) {
+            Ok(entries) => entries,
+            Err(error) => {
+                abstentions.push(GcAbstention {
+                    resource_id: None,
+                    path: prefix.path(),
+                    reason: format!("workspace directory cannot be read: {error}"),
+                });
+                continue;
+            }
+        };
+        for entry in entries {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
                 continue;
@@ -673,9 +821,11 @@ fn active_resource_paths(
 ) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for resource_id in active_resource_ids {
-        let record = resources::get(root, resource_id)?
-            .with_context(|| format!("active lease references missing resource {resource_id}"))?;
-        paths.push(resources::absolute_path(root, &record)?);
+        // Without a catalog record there is nothing to plan against, and the
+        // entry's lock still keeps it out of reach.
+        if let Some(record) = resources::get(root, resource_id)? {
+            paths.push(resources::absolute_path(root, &record)?);
+        }
     }
     paths.sort();
     paths.dedup();
@@ -788,67 +938,136 @@ fn remove_nested_actions(actions: &mut Vec<GcAction>) {
     });
 }
 
-fn apply_action(root: &RootHandle, action: &GcAction) -> Result<()> {
-    let retained = root.platform_root.join("outputs");
-    if std::iter::once(&action.path)
-        .chain(&action.companion_paths)
-        .chain(action.destination.iter())
-        .any(|path| path.starts_with(&retained) || retained.starts_with(path))
-    {
-        bail!("retained output paths cannot be collected");
-    }
-    if action.kind == "repository-identity" {
-        return reconcile_repository_identity(root, action);
-    }
-    if action.kind == "repository-identity-duplicate" {
-        return remove_empty_identity_duplicate(root, action);
-    }
-    let mut all_absent = true;
-    for path in std::iter::once(&action.path).chain(&action.companion_paths) {
-        all_absent &= observe_path(path)?.is_none();
-    }
-    if all_absent {
-        return Ok(());
-    }
-    let record = if matches!(action.kind.as_str(), "artifact" | "repository") {
-        None
-    } else {
-        action
+/// Everything an action is checked against before it removes anything.
+struct ApplyContext<'a> {
+    root: &'a RootHandle,
+    policy: &'a GcConfig,
+    planned: &'a HashMap<&'a str, &'a ResourceRecord>,
+    orphans: &'a BTreeMap<PathBuf, orphan::Evidence>,
+}
+
+impl ApplyContext<'_> {
+    /// Apply one action, or say why it no longer applies. Its entries are
+    /// claimed only until they are out of the cache; deleting the bytes, which
+    /// is the slow part, happens after commands can use those entries again.
+    fn apply(
+        &self,
+        action: &GcAction,
+        coordination: &mut Coordination,
+    ) -> Result<Option<&'static str>> {
+        let root = self.root;
+        let retained = root.platform_root.join("outputs");
+        if std::iter::once(&action.path)
+            .chain(&action.companion_paths)
+            .chain(action.destination.iter())
+            .any(|path| path.starts_with(&retained) || retained.starts_with(path))
+        {
+            bail!("retained output paths cannot be collected");
+        }
+        let identity_step = match action.kind.as_str() {
+            "repository-identity" => Some(reconcile_repository_identity as fn(_, _) -> _),
+            "repository-identity-duplicate" => {
+                Some(remove_empty_identity_duplicate as fn(_, _) -> _)
+            }
+            _ => None,
+        };
+        if let Some(step) = identity_step {
+            // Moving a workspace rewrites records of entries below it.
+            return Ok(
+                match coordination.exclusively(root, || step(root, action))? {
+                    Some(()) => None,
+                    None => {
+                        Some("workspace identity is reconciled when no routed command is running")
+                    }
+                },
+            );
+        }
+        let workspace = matches!(action.kind.as_str(), "repository" | orphan::ACTION_KIND)
+            .then(|| action.path.file_name())
+            .flatten()
+            .map(|name| name.to_string_lossy().into_owned());
+        let Some(claim) = EntryClaim::try_new(root, workspace.iter().chain(&action.resource_id))?
+        else {
+            return Ok(Some("entry is in use by a running command"));
+        };
+        if action.kind == orphan::ACTION_KIND {
+            let staged = orphan::apply(
+                root,
+                self.policy,
+                action,
+                self.orphans
+                    .get(&action.path)
+                    .context("missing current orphan admission")?,
+            )?;
+            drop(claim);
+            return staged.delete().map(|()| None);
+        }
+        let mut all_absent = true;
+        for path in std::iter::once(&action.path).chain(&action.companion_paths) {
+            all_absent &= observe_path(path)?.is_none();
+        }
+        if all_absent {
+            return Ok(None);
+        }
+        if !self.unchanged(action)? {
+            return Ok(Some(
+                "entry was used again after this collection was planned",
+            ));
+        }
+        let record = action
             .resource_id
             .as_deref()
-            .map(|resource_id| resources::get(root, resource_id))
-            .transpose()?
-            .flatten()
-    };
-    if let Some(record) = record.as_ref() {
-        match record.cleanup {
-            CleanupStrategy::Retain => bail!("retained final outputs cannot be collected"),
-            CleanupStrategy::OwnedDirectory => {
-                owned_transaction(root, action)?;
-                resources::remove_record(root, &record.resource_id)?;
-            }
-            CleanupStrategy::SccacheServerAware => {
-                stop_sccache(record, &action.path)?;
-                owned_transaction(root, action)?;
-                resources::remove_record(root, &record.resource_id)?;
-            }
-            _ => {
-                run_native_cleanup(record, &action.path, &action.reason)?;
-                resources::mark_maintained(root, &record.resource_id)?;
+            .filter(|_| action.kind != "artifact")
+            .and_then(|id| self.planned.get(id).copied());
+        if record.is_some_and(|record| record.cleanup == CleanupStrategy::Retain) {
+            bail!("retained final outputs cannot be collected");
+        }
+        if let Some(record) =
+            record.filter(|record| record.cleanup == CleanupStrategy::SccacheServerAware)
+        {
+            stop_sccache(record, &action.path)?;
+        }
+        let staged = stage(root, action)?;
+        if let Some(record) = record {
+            resources::remove_record(root, &record.resource_id)?;
+        }
+        if action.kind == "repository" {
+            for (id, nested) in self.planned {
+                if resources::absolute_path(root, nested)
+                    .is_ok_and(|path| path.starts_with(&action.path))
+                {
+                    resources::remove_record(root, id)?;
+                }
             }
         }
-    } else {
-        let nested_resources = if action.kind == "repository" {
-            resources::resource_ids_under(root, &action.path)?
-        } else {
-            Vec::new()
-        };
-        owned_transaction(root, action)?;
-        for resource_id in nested_resources {
-            resources::remove_record(root, &resource_id)?;
-        }
+        drop(claim);
+        staged.delete()?;
+        Ok(None)
     }
-    Ok(())
+
+    /// Commands run while a collection plans. Once its entries are claimed,
+    /// only evidence that still reads as planned may be acted on.
+    fn unchanged(&self, action: &GcAction) -> Result<bool> {
+        let root = self.root;
+        Ok(
+            match (action.kind.as_str(), action.resource_id.as_deref()) {
+                ("repository", _) => {
+                    let bytes = fs::read(action.path.join("identity.json"))?;
+                    serde_json::from_slice::<IdentityRecord>(&bytes)?.last_used_unix
+                        == action.last_used_unix
+                }
+                ("artifact", Some(digest)) => {
+                    let bytes = fs::read(artifacts::metadata_path(root, digest)?)?;
+                    serde_json::from_slice::<ArtifactRecord>(&bytes)?.last_verified_unix
+                        == action.last_used_unix
+                }
+                (_, Some(id)) => {
+                    resources::get(root, id)?.as_ref() == self.planned.get(id).copied()
+                }
+                _ => bail!("collection action has no ownership evidence"),
+            },
+        )
+    }
 }
 
 fn remove_empty_identity_duplicate(root: &RootHandle, action: &GcAction) -> Result<()> {
@@ -864,7 +1083,7 @@ fn remove_empty_identity_duplicate(root: &RootHandle, action: &GcAction) -> Resu
     if !is_empty_identity_duplicate(root, &action.path, &destination, &record)? {
         bail!("workspace identity is no longer a safe empty duplicate");
     }
-    owned_transaction(root, action)?;
+    stage(root, action)?.delete()?;
     remove_empty_prefix(action.path.parent(), &root.repos())
 }
 
@@ -1126,7 +1345,18 @@ fn remove_empty_prefix(prefix: Option<&Path>, boundary: &Path) -> Result<()> {
     Ok(())
 }
 
-fn owned_transaction(root: &RootHandle, action: &GcAction) -> Result<()> {
+/// Entries already moved out of the cache, waiting to be deleted.
+struct Staged {
+    trash: PathBuf,
+}
+
+impl Staged {
+    fn delete(self) -> Result<()> {
+        remove_path(&self.trash)
+    }
+}
+
+fn stage(root: &RootHandle, action: &GcAction) -> Result<Staged> {
     let transaction_id = uuid::Uuid::new_v4().simple().to_string();
     let trash_path = root.trash().join(&transaction_id);
     let journal_path = root
@@ -1143,7 +1373,7 @@ fn owned_transaction(root: &RootHandle, action: &GcAction) -> Result<()> {
     for path in &paths {
         validate_action_path(root, path)?;
     }
-    let mut journal = TrashJournal {
+    let journal = TrashJournal {
         schema_version: 1,
         transaction_id: transaction_id.clone(),
         resource_id: action.resource_id.clone(),
@@ -1152,7 +1382,17 @@ fn owned_transaction(root: &RootHandle, action: &GcAction) -> Result<()> {
         committed: false,
         created_unix: now_unix(),
     };
-    write_json_atomic(&journal_path, &journal)?;
+    if let Err(error) = write_json_atomic(&journal_path, &journal) {
+        let ([path], true) = (paths.as_slice(), crate::util::is_storage_full(&error)) else {
+            return Err(error);
+        };
+        // No room for a journal, and only deleting makes room. One directory
+        // needs none: its rename is atomic, so it is either still in place or
+        // already committed.
+        fs::rename(path, &trash_path)
+            .with_context(|| format!("move {} into owned GC trash", path.display()))?;
+        return Ok(Staged { trash: trash_path });
+    }
     fs::create_dir_all(&trash_path)?;
     for (index, path) in paths.iter().enumerate() {
         let staged = observe_path(path).and_then(|metadata| {
@@ -1173,14 +1413,15 @@ fn owned_transaction(root: &RootHandle, action: &GcAction) -> Result<()> {
             return Err(error);
         }
     }
-    journal.committed = true;
-    write_json_atomic(&journal_path, &journal)?;
-    remove_path(&trash_path)?;
-    fs::remove_file(journal_path)?;
-    Ok(())
+    // Removing the journal commits: trash without one is always finished by
+    // deleting it. Unlike writing a new state, this needs no free space.
+    fs::remove_file(&journal_path)?;
+    Ok(Staged { trash: trash_path })
 }
 
-fn recover_trash(root: &RootHandle) -> Result<()> {
+/// Finish interrupted deletions. One that cannot finish is reported and stays
+/// in the backlog; it does not stop the rest of the collection.
+fn recover_trash(root: &RootHandle, failures: &mut Vec<GcFailure>) -> Result<()> {
     let directory = root.control().join("gc-journal");
     validate_action_path(root, &directory)?;
     let Some(metadata) = observe_path(&directory)? else {
@@ -1192,31 +1433,81 @@ fn recover_trash(root: &RootHandle) -> Result<()> {
             directory.display()
         );
     }
-    for entry in fs::read_dir(directory)? {
+    for entry in fs::read_dir(&directory)? {
         let entry = entry?;
         if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
             continue;
         }
-        let journal: TrashJournal = serde_json::from_slice(&fs::read(entry.path())?)
-            .with_context(|| format!("parse GC journal {}", entry.path().display()))?;
-        if journal.schema_version != 1
-            || journal.transaction_id.is_empty()
-            || journal.trash_path != root.trash().join(&journal.transaction_id)
-            || !journal.trash_path.starts_with(root.trash())
-        {
-            bail!("invalid GC journal {}", entry.path().display());
+        if let Err(error) = recover_transaction(root, &entry.path()) {
+            failures.push(GcFailure {
+                resource_id: None,
+                path: entry.path(),
+                phase: "recover".to_owned(),
+                error: format!("{error:#}"),
+            });
         }
-        validate_action_path(root, &journal.trash_path)?;
-        if observe_path(&journal.trash_path)?.is_some() {
-            if journal.committed {
-                remove_path(&journal.trash_path)?;
-            } else {
-                restore_uncommitted(root, &journal)?;
-            }
+    }
+    sweep_interrupted_writes(&root.control().join("gc-journal"))?;
+    if let Err(error) = delete_unjournaled_trash(root, &directory) {
+        failures.push(GcFailure {
+            resource_id: None,
+            path: root.trash(),
+            phase: "recover".to_owned(),
+            error: format!("{error:#}"),
+        });
+    }
+    Ok(())
+}
+
+/// A transaction writes its journal before it stages anything and removes it to
+/// commit, so trash without a journal has already left the cache for good.
+fn delete_unjournaled_trash(root: &RootHandle, journals: &Path) -> Result<()> {
+    validate_action_path(root, &root.trash())?;
+    if !observe_path(&root.trash())?.is_some_and(|metadata| metadata.is_dir()) {
+        return Ok(());
+    }
+    for entry in fs::read_dir(root.trash())
+        .with_context(|| format!("inspect GC path {}", root.trash().display()))?
+    {
+        let path = entry?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if observe_path(&journals.join(format!("{name}.json")))?.is_none() {
+            remove_path(&path)?;
         }
-        if observe_path(&journal.trash_path)?.is_none() {
-            fs::remove_file(entry.path())?;
+    }
+    Ok(())
+}
+
+fn recover_transaction(root: &RootHandle, journal_path: &Path) -> Result<()> {
+    let journal: TrashJournal = serde_json::from_slice(&fs::read(journal_path)?)
+        .with_context(|| format!("parse GC journal {}", journal_path.display()))?;
+    if journal.schema_version != 1
+        || journal.transaction_id.is_empty()
+        || journal.trash_path != root.trash().join(&journal.transaction_id)
+        || !journal.trash_path.starts_with(root.trash())
+    {
+        bail!("invalid GC journal {}", journal_path.display());
+    }
+    validate_action_path(root, &journal.trash_path)?;
+    if observe_path(&journal.trash_path)?.is_some() {
+        if journal.committed {
+            remove_path(&journal.trash_path)?;
+        } else {
+            // A command may be creating one of these entries again.
+            let entries = journal
+                .original_paths
+                .iter()
+                .filter_map(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .chain(journal.resource_id.clone())
+                .collect::<Vec<_>>();
+            let _claim = EntryClaim::try_new(root, &entries)?
+                .context("an interrupted collection's entry is in use")?;
+            restore_uncommitted(root, &journal)?;
         }
+    }
+    if observe_path(&journal.trash_path)?.is_none() {
+        fs::remove_file(journal_path)?;
     }
     Ok(())
 }
@@ -1232,10 +1523,9 @@ fn restore_uncommitted(root: &RootHandle, journal: &TrashJournal) -> Result<()> 
             continue;
         }
         if observe_path(original)?.is_some() {
-            bail!(
-                "cannot restore uncommitted GC transaction because {} already exists",
-                original.display()
-            );
+            // A command rebuilt this entry. What was staged is the older copy
+            // of a disposable cache, and goes with the rest of the trash.
+            continue;
         }
         if let Some(parent) = original.parent() {
             fs::create_dir_all(parent)?;
@@ -1252,159 +1542,24 @@ fn restore_uncommitted(root: &RootHandle, journal: &TrashJournal) -> Result<()> 
 
 fn stop_sccache(record: &ResourceRecord, path: &Path) -> Result<()> {
     let program = resolve_program(record, "sccache")?;
-    let mut command = Command::new(program);
-    command
+    let mut server = Command::new(program)
         .arg("--stop-server")
         .env("SCCACHE_DIR", path)
-        .envs(&record.native_environment);
-    let output = run_bounded(command, "stop owned sccache server")?;
-    if !output.status.success() {
-        bail!(
-            "sccache refused to stop its owned server: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(())
-}
-
-fn run_native_cleanup(record: &ResourceRecord, path: &Path, reason: &str) -> Result<()> {
-    let (program_name, args, environment): (&str, Vec<String>, Vec<(String, String)>) =
-        match record.cleanup {
-            CleanupStrategy::GoBuild => (
-                "go",
-                vec!["clean".into(), "-cache".into()],
-                vec![("GOCACHE".into(), path.to_string_lossy().into_owned())],
-            ),
-            CleanupStrategy::GoModule => (
-                "go",
-                vec!["clean".into(), "-modcache".into()],
-                vec![("GOMODCACHE".into(), path.to_string_lossy().into_owned())],
-            ),
-            CleanupStrategy::Npm => (
-                "npm",
-                if reason == "pressure" || reason == "stale" {
-                    vec![
-                        "cache".into(),
-                        "clean".into(),
-                        "--force".into(),
-                        "--cache".into(),
-                        path.to_string_lossy().into_owned(),
-                    ]
-                } else {
-                    vec![
-                        "cache".into(),
-                        "verify".into(),
-                        "--cache".into(),
-                        path.to_string_lossy().into_owned(),
-                    ]
-                },
-                Vec::new(),
-            ),
-            CleanupStrategy::PnpmStore => (
-                "pnpm",
-                vec![
-                    "--store-dir".into(),
-                    path.to_string_lossy().into_owned(),
-                    "store".into(),
-                    "prune".into(),
-                ],
-                Vec::new(),
-            ),
-            CleanupStrategy::Uv => (
-                "uv",
-                vec![
-                    "cache".into(),
-                    "prune".into(),
-                    "--cache-dir".into(),
-                    path.to_string_lossy().into_owned(),
-                ],
-                Vec::new(),
-            ),
-            CleanupStrategy::Pip => (
-                "pip",
-                vec![
-                    "--cache-dir".into(),
-                    path.to_string_lossy().into_owned(),
-                    "cache".into(),
-                    "purge".into(),
-                ],
-                Vec::new(),
-            ),
-            CleanupStrategy::Ccache => (
-                "ccache",
-                vec![
-                    "-d".into(),
-                    path.to_string_lossy().into_owned(),
-                    "--cleanup".into(),
-                ],
-                Vec::new(),
-            ),
-            CleanupStrategy::BunInstall => (
-                "bun",
-                vec!["pm".into(), "cache".into(), "rm".into()],
-                vec![(
-                    "BUN_INSTALL_CACHE_DIR".into(),
-                    path.to_string_lossy().into_owned(),
-                )],
-            ),
-            CleanupStrategy::YarnClassic => (
-                "yarn",
-                vec![
-                    "cache".into(),
-                    "clean".into(),
-                    "--cache-folder".into(),
-                    path.to_string_lossy().into_owned(),
-                ],
-                Vec::new(),
-            ),
-            CleanupStrategy::Retain
-            | CleanupStrategy::OwnedDirectory
-            | CleanupStrategy::SccacheServerAware => {
-                bail!("owned cleanup strategy was passed to native cleanup")
-            }
-        };
-    let program = resolve_program(record, program_name)?;
-    let mut command = Command::new(program);
-    command
-        .args(&record.native_prefix)
-        .args(args)
         .envs(&record.native_environment)
-        .envs(environment);
-    let output = run_bounded(command, "run native cache cleanup")?;
-    if !output.status.success() {
-        bail!(
-            "native cleanup exited with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(())
-}
-
-fn run_bounded(mut command: Command, operation: &str) -> Result<NativeOutput> {
-    command.stdout(Stdio::null()).stderr(Stdio::piped());
-    let mut child = command.spawn().with_context(|| operation.to_owned())?;
-    let stderr = child
-        .stderr
-        .take()
-        .context("capture native cleanup stderr")?;
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let mut stderr = stderr;
-        stderr.read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let status = match child.wait_timeout(Duration::from_secs(120))? {
-        Some(status) => status,
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("stop owned sccache server")?;
+    match server.wait_timeout(Duration::from_secs(30))? {
+        Some(status) if status.success() => Ok(()),
+        Some(status) => bail!("sccache refused to stop its owned server: {status}"),
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("{operation} exceeded the 120 second safety timeout");
+            let _ = server.kill();
+            let _ = server.wait();
+            bail!("sccache did not stop its owned server within 30 seconds")
         }
-    };
-    let stderr = reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("native cleanup stderr reader panicked"))??;
-    Ok(NativeOutput { status, stderr })
+    }
 }
 
 fn resolve_program(record: &ResourceRecord, fallback: &str) -> Result<PathBuf> {
@@ -1445,10 +1600,33 @@ fn remove_path(path: &Path) -> Result<()> {
         return Ok(());
     };
     if metadata.is_dir() {
-        fs::remove_dir_all(path)?;
+        if let Err(error) = fs::remove_dir_all(path) {
+            if error.kind() != ErrorKind::PermissionDenied {
+                return Err(error.into());
+            }
+            // Some tools write-protect the directories they cache.
+            for entry in WalkDir::new(path).follow_links(false).into_iter().flatten() {
+                if entry.file_type().is_dir() {
+                    make_writable(entry.path())?;
+                }
+            }
+            fs::remove_dir_all(path)?;
+        }
     } else {
         fs::remove_file(path)?;
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn make_writable(directory: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn make_writable(_directory: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -1540,8 +1718,8 @@ mod planning_tests {
             action("repository-identity", &repository, 0),
             action("repository-identity-duplicate", &repository, 0),
         ];
-        let total = measure_action_sizes(&root, &mut actions, &mut |_| {}).unwrap();
-        assert_eq!(total, directory_size(&root.platform_root));
+        let (total, _) = measure_action_sizes(&root, &mut actions, &[], &mut |_| {}).unwrap();
+        assert_eq!(total, 11 + 8, "workspace and cache payload, no records");
         assert_eq!(actions[0].bytes, 11);
         assert_eq!(
             actions[1].bytes, 123,

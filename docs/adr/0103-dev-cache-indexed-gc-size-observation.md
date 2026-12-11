@@ -8,6 +8,8 @@ owner: dev-cache
 status: proposed
 verification: pending
 
+[ADR 0146](0146-bounded-cache-growth-with-per-entry-locks.md) lets applied collection run beside active commands and supersedes the exclusive-collection rules below.
+
 [ADR 0127](0127-active-workload-root-coordination.md) extends routed shared coordination through the active workload, deferring applied collection until those leases finish. The size-observation and mutation-authority rules below remain unchanged.
 
 ## Decision

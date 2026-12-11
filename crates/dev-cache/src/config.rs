@@ -57,8 +57,11 @@ pub struct AdapterConfig {
 pub struct GcConfig {
     pub min_free_bytes: u64,
     pub target_free_bytes: u64,
+    /// Most disposable cache to keep. Unset means [`GcConfig::size_limit`]'s
+    /// share of the volume, never unlimited.
     pub max_bytes: Option<u64>,
     pub stale_after_days: u64,
+    /// Entries used this recently go only when the volume is nearly full.
     pub pressure_min_age_hours: u64,
     pub orphan_grace_days: u64,
     pub temp_grace_hours: u64,
@@ -145,10 +148,27 @@ impl Default for GcConfig {
             target_free_bytes: 100 * 1024 * 1024 * 1024,
             max_bytes: None,
             stale_after_days: 120,
-            pressure_min_age_hours: 24,
+            pressure_min_age_hours: 4,
             orphan_grace_days: 7,
             temp_grace_hours: 24,
         }
+    }
+}
+
+impl GcConfig {
+    /// The size the disposable cache is kept under: the configured limit, or a
+    /// quarter of the volume up to 64 GiB.
+    pub fn size_limit(&self, volume_bytes: u64) -> u64 {
+        self.max_bytes
+            .unwrap_or_else(|| (volume_bytes / 4).min(64 * 1024 * 1024 * 1024))
+    }
+
+    /// Below this much free space, recent entries go as well: the configured
+    /// minimum, up to a quarter of the volume or 10 GiB.
+    pub fn critical_free_bytes(min_free_bytes: u64, volume_bytes: u64) -> u64 {
+        min_free_bytes
+            .min(volume_bytes / 4)
+            .min(10 * 1024 * 1024 * 1024)
     }
 }
 

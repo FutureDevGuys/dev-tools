@@ -67,7 +67,7 @@ stale_after_days = 90
 
     assert_eq!(resolved.root, Some(PathBuf::from("/environment/cache")));
     assert_eq!(resolved.gc.stale_after_days, 90);
-    assert_eq!(resolved.gc.pressure_min_age_hours, 24);
+    assert_eq!(resolved.gc.pressure_min_age_hours, 4);
 }
 
 #[test]
@@ -3006,14 +3006,14 @@ fn garbage_collection_is_dry_run_first_and_honors_active_leases() {
         ..GcOverrides::default()
     };
 
-    let lease = RootLease::shared(&root, "test-build").expect("shared build lease");
+    let relocation = RootLease::exclusive(&root).expect("root-wide operation");
     assert!(gc::collect_if_idle(&root, &policy, 120, &overrides, true)
         .expect("automatic GC deferral")
         .is_none());
     let busy = gc::collect(&root, &policy, 120, &overrides, true)
-        .expect_err("GC must refuse an active build lease");
+        .expect_err("GC must refuse a root-wide operation");
     assert!(busy.to_string().contains("busy"));
-    drop(lease);
+    drop(relocation);
 
     let plan = gc::collect(&root, &policy, 120, &overrides, false).expect("GC plan");
     assert!(!plan.applied);
@@ -3031,7 +3031,7 @@ fn garbage_collection_is_dry_run_first_and_honors_active_leases() {
 }
 
 #[test]
-fn garbage_collection_preserves_active_preview_and_defers_apply_until_completion() {
+fn garbage_collection_removes_idle_entries_and_keeps_active_ones() {
     let temp = tempfile::tempdir().expect("temporary directory");
     let root = RootHandle::initialize(&temp.path().join("cache-root")).expect("cache root");
     let active_path = root.shared().join("meson/packages");
@@ -3090,18 +3090,18 @@ fn garbage_collection_preserves_active_preview_and_defers_apply_until_completion
         .iter()
         .any(|item| item.resource_id.as_ref() == Some(&active_ids[0])
             && item.reason.contains("active routed command")));
-    assert!(gc::collect_if_idle(&root, &policy, 120, &overrides, true)
-        .expect("automatic collection defers during active work")
-        .is_none());
-    let busy = gc::collect(&root, &policy, 120, &overrides, true)
-        .expect_err("explicit collection cannot exclude nested routed setup");
-    assert!(busy.to_string().contains("busy"));
-    assert!(active_path.exists());
-    assert!(inactive_path.exists());
+    let during = gc::collect_if_idle(&root, &policy, 120, &overrides, true)
+        .expect("collection during active work")
+        .expect("running commands do not defer collection");
+    assert!(during.complete);
+    assert_eq!(during.in_use_bytes, 5, "the active entry holds 5 bytes");
+    assert_eq!(fs::read(active_path.join("cache.bin")).unwrap(), b"cache");
+    assert!(!inactive_path.exists());
+    RootLease::shared(&root, "nested").expect("nested setup still starts");
     drop(active);
 
     let drained = gc::collect(&root, &policy, 120, &overrides, true)
-        .expect("both resources become collectible after active work finishes");
+        .expect("the entry becomes collectible after active work finishes");
     assert!(drained.applied);
     assert!(drained.complete);
     assert!(!active_path.exists());
@@ -3859,8 +3859,7 @@ fn bounded_automatic_collection_reports_remaining_work_until_drained() {
 fn collection_reports_an_unattainable_space_target_without_false_failure() {
     let temp = tempfile::tempdir().expect("temporary directory");
     let root = RootHandle::initialize(&temp.path().join("cache-root")).expect("cache root");
-    fs::write(root.control().join("unmanaged-control-state"), b"state")
-        .expect("noncollectible control state");
+    fs::write(root.shared().join("unmanaged"), b"state").expect("uncataloged cache data");
     let mut policy = Config::default().gc;
     policy.min_free_bytes = 0;
     policy.target_free_bytes = 0;
@@ -3872,72 +3871,6 @@ fn collection_reports_an_unattainable_space_target_without_false_failure() {
     assert!(report.size_limit_shortfall_bytes > 0);
     assert!(report.failures.is_empty());
     assert_eq!(report.trash_backlog, 0);
-}
-
-#[cfg(unix)]
-#[test]
-fn native_cleanup_reuses_the_recorded_tool_and_exact_managed_path() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let temp = tempfile::tempdir().expect("temporary directory");
-    let root = RootHandle::initialize(&temp.path().join("cache-root")).expect("cache root");
-    let cache = root.shared().join("go-build");
-    fs::create_dir_all(&cache).expect("Go cache");
-    fs::write(cache.join("cache.bin"), b"cache").expect("Go cache data");
-    let log = temp.path().join("native.log");
-    let tool = temp.path().join("go-real");
-    fs::write(
-        &tool,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"$*\" \"$GOCACHE\" \"$DEV_CACHE_NATIVE_TEST\" > '{}'\n",
-            log.display()
-        ),
-    )
-    .expect("fake native tool");
-    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).expect("executable native tool");
-    let native = NativeTool {
-        program: Some(tool),
-        prefix: Vec::new(),
-        environment: std::collections::BTreeMap::from([(
-            "DEV_CACHE_NATIVE_TEST".to_owned(),
-            "recorded".to_owned(),
-        )]),
-    };
-    let ids = resources::register_routed(
-        &root,
-        Adapter::Go,
-        &HashMap::from([("GOCACHE".to_owned(), cache.to_string_lossy().into_owned())]),
-        &native,
-        &BTreeSet::new(),
-    )
-    .expect("register Go cache");
-    resources::complete(&root, &ids).expect("complete Go cache");
-
-    let mut policy = Config::default().gc;
-    policy.min_free_bytes = 0;
-    policy.target_free_bytes = 0;
-    let report = gc::collect(
-        &root,
-        &policy,
-        120,
-        &GcOverrides {
-            stale_after_days: Some(0),
-            ..GcOverrides::default()
-        },
-        true,
-    )
-    .expect("native cleanup");
-    assert!(report.complete);
-    let output = fs::read_to_string(log).expect("native cleanup log");
-    assert_eq!(
-        output,
-        format!("clean -cache\n{}\nrecorded\n", cache.display())
-    );
-    assert!(resources::get(&root, &ids[0])
-        .expect("catalog read")
-        .expect("catalog record")
-        .last_maintained_unix
-        .is_some());
 }
 
 #[cfg(unix)]
