@@ -145,6 +145,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           cargo "+$env:RUST_VERSION" test --locked --target $env:BUILD_TARGET -p sync-configs --test overlay_contracts --test standalone_contracts
+          cargo "+$env:RUST_VERSION" test --locked --target $env:BUILD_TARGET -p sync-configs --lib overlay::transaction::sys::tests::
           cargo "+$env:RUST_VERSION" test --locked --target $env:BUILD_TARGET -p update-all --lib tasks::windows_tests::
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:

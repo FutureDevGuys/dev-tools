@@ -6,8 +6,10 @@
 //! serial and file index and revalidated by pathname around every operation.
 //! Reparse points are never followed. Publication writes a private temporary
 //! beside the leaf, flushes it, and replaces the leaf with a write-through
-//! `MoveFileExW`. Ownership and ACLs are not audited; leaves inherit the
-//! parent's ACL, and the journal's mode/group fields carry fixed values.
+//! `MoveFileExW`. Recovery documents require a protected current-user ACL.
+
+#[path = "private_windows.rs"]
+mod private;
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -301,6 +303,12 @@ pub(super) struct Directory {
     id: FileId,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DocumentKind {
+    Overlay,
+    Recovery,
+}
+
 impl Directory {
     fn validate(&self) -> Result<()> {
         if directory_identity(&self.path)? != self.id {
@@ -334,7 +342,7 @@ impl Directory {
         &self,
         name: &OsStr,
         limit: u64,
-        allow_empty: bool,
+        kind: DocumentKind,
     ) -> Result<Option<AtomicDocument>> {
         validate_name(name)?;
         self.validate()?;
@@ -345,11 +353,14 @@ impl Directory {
             Err(error) => return Err(error).context("open held document"),
         };
         require_exact_name(&path, name)?;
+        if kind == DocumentKind::Recovery {
+            private::verify(&file)?;
+        }
         let before = observe_handle(&file)?;
         if before.attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
             || before.links != 1
             || before.size > limit
-            || (!allow_empty && before.size == 0)
+            || (kind == DocumentKind::Recovery && before.size == 0)
         {
             bail!("held document has unsafe custody or content bounds");
         }
@@ -372,14 +383,19 @@ impl Directory {
 
     // Windows refuses MoveFileExW over an open destination, even with delete sharing.
     // Exclude writers during each fresh check and close the handle before the operation.
-    fn recheck(&self, name: &OsStr, expected: &ArtifactIdentity) -> io::Result<()> {
+    fn recheck(
+        &self,
+        name: &OsStr,
+        kind: DocumentKind,
+        expected: &ArtifactIdentity,
+    ) -> io::Result<()> {
         let _guard = OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(self.path.join(name))?;
         let current = self
-            .read_regular(name, expected.length, true)
+            .read_regular(name, expected.length, kind)
             .map_err(io::Error::other)?;
         if current.as_ref().map(|doc| &doc.identity) != Some(expected) {
             return Err(io::Error::other(
@@ -394,14 +410,14 @@ impl Directory {
         name: &OsStr,
         bytes: &[u8],
         limit: u64,
-        allow_empty: bool,
+        kind: DocumentKind,
         expected: Option<&ArtifactIdentity>,
     ) -> Result<bool> {
         validate_name(name)?;
-        if bytes.len() as u64 > limit || (!allow_empty && bytes.is_empty()) {
+        if bytes.len() as u64 > limit || (kind == DocumentKind::Recovery && bytes.is_empty()) {
             bail!("held document exceeds its content bounds");
         }
-        let current = self.read_regular(name, limit, true)?;
+        let current = self.read_regular(name, limit, kind)?;
         match (
             current.as_ref().map(|document| &document.identity),
             expected,
@@ -414,14 +430,18 @@ impl Directory {
         let temporary = self
             .path
             .join(format!("{PREFIX}tmp-{}", uuid::Uuid::new_v4().simple()));
-        let mut file = OpenOptions::new()
-            .access_mode(FILE_GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER)
-            .create_new(true)
-            .share_mode(0)
-            .open(&temporary)
-            .context("create overlay staging file")?;
+        let mut file = if kind == DocumentKind::Recovery {
+            private::create(&temporary)?
+        } else {
+            OpenOptions::new()
+                .access_mode(FILE_GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER)
+                .create_new(true)
+                .share_mode(0)
+                .open(&temporary)
+                .context("create overlay staging file")?
+        };
         let staged = (|| {
-            if expected.is_some() {
+            if kind == DocumentKind::Overlay && expected.is_some() {
                 copy_security(&open_no_follow(&destination, false, false)?, &file)?;
             }
             file.write_all(bytes)?;
@@ -435,7 +455,7 @@ impl Directory {
             }
             retry(|| {
                 if let Some(identity) = expected {
-                    self.recheck(name, identity)?;
+                    self.recheck(name, kind, identity)?;
                 }
                 // SAFETY: both arguments are NUL-terminated and outlive the call.
                 let moved = unsafe {
@@ -466,19 +486,19 @@ impl Directory {
         &self,
         name: &OsStr,
         limit: u64,
-        allow_empty: bool,
+        kind: DocumentKind,
         expected: &ArtifactIdentity,
     ) -> Result<bool> {
-        if (!allow_empty && expected.length == 0) || expected.length > limit {
+        if (kind == DocumentKind::Recovery && expected.length == 0) || expected.length > limit {
             bail!("held document removal identity is invalid");
         }
-        let current = self.read_regular(name, limit, allow_empty)?;
+        let current = self.read_regular(name, limit, kind)?;
         if let Some(current) = &current {
             if current.identity != *expected {
                 bail!("held document removal does not match expected content");
             }
             retry(|| {
-                self.recheck(name, expected)?;
+                self.recheck(name, kind, expected)?;
                 fs::remove_file(self.path.join(name))
             })
             .context("remove exact held document")?;
@@ -496,7 +516,7 @@ impl Directory {
         name: &OsStr,
         authority: &FileAuthority,
     ) -> Result<Option<AtomicDocument>> {
-        self.read_regular(name, authority.limit, true)
+        self.read_regular(name, authority.limit, DocumentKind::Overlay)
     }
 
     pub(super) fn write_file_with_group(
@@ -506,7 +526,13 @@ impl Directory {
         authority: &FileAuthority,
         expected_current: Option<&ArtifactIdentity>,
     ) -> Result<bool> {
-        self.publish(name, bytes, authority.limit, true, expected_current)
+        self.publish(
+            name,
+            bytes,
+            authority.limit,
+            DocumentKind::Overlay,
+            expected_current,
+        )
     }
 
     pub(super) fn remove_file_with_group(
@@ -515,7 +541,7 @@ impl Directory {
         authority: &FileAuthority,
         expected: &ArtifactIdentity,
     ) -> Result<bool> {
-        self.remove_regular(name, authority.limit, true, expected)
+        self.remove_regular(name, authority.limit, DocumentKind::Overlay, expected)
     }
 
     pub(super) fn read(
@@ -523,7 +549,7 @@ impl Directory {
         name: &OsStr,
         authority: &DocumentAuthority,
     ) -> Result<Option<AtomicDocument>> {
-        self.read_regular(name, authority.limit, false)
+        self.read_regular(name, authority.limit, DocumentKind::Recovery)
     }
 
     pub(super) fn write(
@@ -533,7 +559,13 @@ impl Directory {
         authority: &DocumentAuthority,
         expected_current: Option<&ArtifactIdentity>,
     ) -> Result<bool> {
-        self.publish(name, bytes, authority.limit, false, expected_current)
+        self.publish(
+            name,
+            bytes,
+            authority.limit,
+            DocumentKind::Recovery,
+            expected_current,
+        )
     }
 
     pub(super) fn remove(
@@ -542,7 +574,7 @@ impl Directory {
         authority: &DocumentAuthority,
         expected: &ArtifactIdentity,
     ) -> Result<bool> {
-        self.remove_regular(name, authority.limit, false, expected)
+        self.remove_regular(name, authority.limit, DocumentKind::Recovery, expected)
     }
 
     pub(super) fn read_symbolic_link(&self, name: &OsStr) -> Result<Option<PathBuf>> {
@@ -725,6 +757,27 @@ mod tests {
             mode: 0o600,
             limit: 1024,
         }
+    }
+
+    #[test]
+    fn recovery_requires_the_private_acl_even_when_the_bytes_match() {
+        let temp = tempfile::tempdir().unwrap();
+        let (directory, _) = prepare(temp.path()).unwrap();
+        let name = OsStr::new("recovery.json");
+        let path = temp.path().join(name);
+        let authority = super::super::journal_authority();
+        directory
+            .write(name, b"original", &authority, None)
+            .unwrap();
+        let original = directory.read(name, &authority).unwrap().unwrap();
+        assert_eq!(original.bytes, b"original");
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"original").unwrap();
+        assert!(directory.read(name, &authority).is_err());
+        assert!(directory
+            .remove(name, &authority, &original.identity)
+            .is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original");
     }
 
     #[test]
