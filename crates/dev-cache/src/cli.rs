@@ -1525,9 +1525,12 @@ fn prepare_adapter_environment(
     )?;
     repository.touch(root)?;
     let mut native = native.clone();
-    for name in ["SCCACHE_SERVER_PORT", "SCCACHE_SERVER_UDS"] {
-        if let Some(value) = values.get(name) {
-            native.environment.insert(name.to_owned(), value.clone());
+    if values.contains_key("SCCACHE_DIR") {
+        for name in ["SCCACHE_SERVER_PORT", "SCCACHE_SERVER_UDS"] {
+            // An address the user chose is not routed, but collection needs it.
+            if let Some(value) = values.get(name).cloned().or_else(|| env::var(name).ok()) {
+                native.environment.insert(name.to_owned(), value);
+            }
         }
     }
     let resource_ids = resources::register_routed(root, adapter, values, &native, hazards)?;

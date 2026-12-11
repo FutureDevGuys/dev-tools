@@ -1550,6 +1550,11 @@ fn restore_uncommitted(root: &RootHandle, journal: &TrashJournal) -> Result<()> 
 }
 
 fn stop_sccache(record: &ResourceRecord, path: &Path) -> Result<()> {
+    // The server leaves by itself after a while without work, and then
+    // `--stop-server` fails because it has nothing to stop.
+    if !sccache_is_listening(&record.native_environment) {
+        return Ok(());
+    }
     let program = resolve_program(record, "sccache")?;
     let mut server = Command::new(program)
         .arg("--stop-server")
@@ -1562,6 +1567,7 @@ fn stop_sccache(record: &ResourceRecord, path: &Path) -> Result<()> {
         .context("stop owned sccache server")?;
     match server.wait_timeout(Duration::from_secs(30))? {
         Some(status) if status.success() => Ok(()),
+        Some(_) if !sccache_is_listening(&record.native_environment) => Ok(()),
         Some(status) => bail!("sccache refused to stop its owned server: {status}"),
         None => {
             let _ = server.kill();
@@ -1569,6 +1575,32 @@ fn stop_sccache(record: &ResourceRecord, path: &Path) -> Result<()> {
             bail!("sccache did not stop its owned server within 30 seconds")
         }
     }
+}
+
+/// Whether anything answers where the recorded sccache server listens. Only a
+/// definite refusal counts as no.
+fn sccache_is_listening(environment: &BTreeMap<String, String>) -> bool {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    #[cfg(unix)]
+    if let Some(socket) = environment.get("SCCACHE_SERVER_UDS") {
+        return match std::os::unix::net::UnixStream::connect(socket) {
+            // sccache spells an abstract socket `\x00name`, which is no path.
+            Err(error) if matches!(error.kind(), ConnectionRefused | NotFound) => {
+                socket.starts_with("\\x00")
+            }
+            _ => true,
+        };
+    }
+    let port = match environment.get("SCCACHE_SERVER_PORT") {
+        Some(port) => port.parse().ok(),
+        None => Some(4226),
+    };
+    port.is_none_or(|port: u16| {
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        std::net::TcpStream::connect_timeout(&address, Duration::from_secs(5))
+            .err()
+            .is_none_or(|error| error.kind() != ConnectionRefused)
+    })
 }
 
 fn resolve_program(record: &ResourceRecord, fallback: &str) -> Result<PathBuf> {
