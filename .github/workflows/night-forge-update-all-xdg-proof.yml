@@ -1,0 +1,87 @@
+# Verification branch only; this file is not part of the product change.
+name: Update All XDG catalog-token verification
+
+on:
+  push:
+    branches:
+      - night-forge/proof-update-all-xdg-token
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: github.repository == 'FutureDevGuys/dev-tools' && github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      RUSTUP_DIST_SERVER: https://static.rust-lang.org
+      BASE: 19a423ac6c0a8fdc13ebe0641ea2c9c70a775946
+      PRODUCT: 7efeca00051184848b09c4a7d958d2735e53616d
+    steps:
+      - name: Check out exact verification sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 4
+          persist-credentials: false
+
+      - name: Verify parent, product scope and pinned Rust
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$PRODUCT"
+          test "$(git rev-parse "$PRODUCT^")" = "$BASE"
+          test "$(git diff --name-only "$PRODUCT" HEAD)" = .github/workflows/night-forge-update-all-xdg-proof.yml
+          git diff --exit-code "$PRODUCT" HEAD -- crates/update-all Cargo.lock
+          pin=1.100.1
+          matches() {
+            local r c
+            r=$(rustup run "$1" rustc --version) || return 1
+            c=$(rustup run "$1" cargo --version) || return 1
+            [[ "$r" == "rustc $pin "* && "$c" == "cargo $pin "* ]]
+          }
+          if matches stable 2>/dev/null; then selected=stable; else
+            selected="$pin"
+            matches "$selected" 2>/dev/null || rustup toolchain install "$selected" --profile minimal --no-self-update
+          fi
+          matches "$selected"
+          rustup run "$selected" rustc --version
+          rustup run "$selected" cargo --version
+          rustup component add rustfmt --toolchain "$selected"
+          rustup run "$selected" cargo fmt -p update-all -- --check
+          printf 'RUSTUP_TOOLCHAIN=%s\nCARGO_TARGET_DIR=%s/update-all-target\n' "$selected" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Reproduce relative XDG on the exact parent
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+          source=crates/update-all/src/tasks/mod.rs
+          restore_candidate() { git restore --source="$GITHUB_SHA" --worktree -- "$source"; }
+          trap restore_candidate EXIT
+          git show "$BASE:$source" > "$source"
+          status=0
+          cargo test --locked --offline -p update-all --test config_selection xdg_config_home -- --test-threads=1 --nocapture \
+            > "$RUNNER_TEMP/xdg-baseline.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/xdg-baseline.txt"
+          test "$status" -ne 0
+          grep -F "thread 'custom_task_config_home_token_ignores_relative_xdg_config_home'" "$RUNNER_TEMP/xdg-baseline.txt"
+          grep -F 'relative XDG_CONFIG_HOME must use the home config directory' "$RUNNER_TEMP/xdg-baseline.txt"
+          grep -E 'test result: FAILED\. .* [1-9][0-9]* failed' "$RUNNER_TEMP/xdg-baseline.txt"
+
+      - name: Verify candidate CLI, catalog behavior and formatting
+        run: |
+          set -euo pipefail
+          git diff --exit-code
+          git diff --check "$BASE" HEAD
+          cargo test --locked --offline -p update-all --test config_selection xdg_config_home -- --test-threads=1 --nocapture | tee "$RUNNER_TEMP/xdg-candidate.txt"
+          grep -F 'test custom_task_config_home_token_ignores_relative_xdg_config_home ... ok' "$RUNNER_TEMP/xdg-candidate.txt"
+          cargo test --locked --offline -p update-all --lib external_catalog_runtime_tokens_expand_without_a_source_checkout -- --test-threads=1
+          cargo test --locked --offline -p update-all --test config_selection -- --test-threads=2
