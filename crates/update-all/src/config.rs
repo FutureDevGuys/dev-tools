@@ -1,5 +1,6 @@
 use crate::cli::{EngineMode, UiMode};
 use crate::completions::registry::{Registry, RegistryProvider, RegistryTool};
+use crate::sections::normalize_task_selector;
 use crate::tasks::validate_catalog_task_order;
 use crate::updaters::{
     builtin_catalog, builtin_windows_foundations, BuiltinReportParser, HostOs, PrivilegeMode,
@@ -1986,7 +1987,7 @@ fn configured_task_selectors(values: Option<Vec<String>>) -> BTreeSet<String> {
     values
         .unwrap_or_default()
         .into_iter()
-        .map(|value| value.to_ascii_lowercase())
+        .map(|value| normalize_task_selector(&value))
         .collect()
 }
 

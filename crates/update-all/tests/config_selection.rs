@@ -343,6 +343,90 @@ fn zero_argument_empty_or_unset_environment_preserves_xdg_and_home_discovery() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn qualified_task_selectors_preserve_exact_case() {
+    let fixture = Fixture::new("qualified-selectors");
+    let config = fixture.root.join("selector.toml");
+    let header = concat!(
+        "[updaters]\n",
+        "run_all_detected = false\n",
+        "catalogs = [\"case-catalog.toml\"]\n",
+    );
+    fs::write(
+        fixture.root.join("case-catalog.toml"),
+        r#"[tasks."local/CaseCheck"]
+label = "Upper fixture"
+command = "fixture-marker"
+args = ["selected"]
+shell = false
+category = "custom"
+
+[tasks."local/casecheck"]
+label = "Lower fixture"
+command = "fixture-marker"
+args = ["fallback"]
+shell = false
+category = "custom"
+"#,
+    )
+    .unwrap();
+    let cases: [(&str, &str, &[&str], [usize; 2]); 6] = [
+        ("category", "", &["--only", "CuStOm"], [1, 1]),
+        ("only-lower", "", &["--only", "local/casecheck"], [0, 1]),
+        ("only-upper", "", &["--only", "local/CaseCheck"], [1, 0]),
+        (
+            "exclude-upper",
+            "",
+            &["--only", "CuStOm", "--exclude", "local/CaseCheck"],
+            [0, 1],
+        ),
+        (
+            "config-include",
+            "include = [\"local/CaseCheck\"]",
+            &[],
+            [1, 0],
+        ),
+        (
+            "config-exclude",
+            "exclude = [\"local/CaseCheck\"]",
+            &["--only", "CuStOm"],
+            [0, 1],
+        ),
+    ];
+    let mut expected = Vec::new();
+    let mut observed = Vec::new();
+    for (label, configured, args, counts) in cases {
+        fs::write(&config, format!("{header}{configured}\n")).unwrap();
+        let mut command = fixture.command(None);
+        command
+            .arg("--config")
+            .arg(&config)
+            .args(["--plain", "--engine-mode", "sync"])
+            .args(args);
+        let output = fixture.capture(command);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{label}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        observed.push((
+            label,
+            [
+                "selected configuration marker completed",
+                "fallback configuration marker completed",
+            ]
+            .map(|marker| stdout.lines().filter(|line| *line == marker).count()),
+        ));
+        expected.push((label, counts));
+    }
+    assert_eq!(
+        observed, expected,
+        "qualified task selectors must preserve exact task ID case"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn custom_task_config_home_token_ignores_relative_xdg_config_home() {
     for case in ["unset", "empty", "absolute", "relative"] {
         let fixture = Fixture::new(case);
