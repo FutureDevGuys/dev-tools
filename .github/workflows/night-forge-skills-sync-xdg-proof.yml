@@ -1,0 +1,85 @@
+# Verification branch only; this file is not part of the product change.
+name: Skills Sync XDG config-home verification
+
+on:
+  push:
+    branches:
+      - night-forge/proof-skills-sync-xdg-home-v2
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: github.repository == 'FutureDevGuys/dev-tools' && github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      RUSTUP_DIST_SERVER: https://static.rust-lang.org
+      BASE: 11600345a863622b7b7082a4b91bc00b9316b8fd
+      PRODUCT: 287605323f71e5f71c0abed07c429fa63e633a70
+    steps:
+      - name: Check out exact proof sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 4
+          persist-credentials: false
+
+      - name: Verify parent, scope and pinned Rust
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$PRODUCT"
+          test "$(git rev-parse "$PRODUCT^")" = "$BASE"
+          test "$(git diff --name-only "$PRODUCT" HEAD)" = .github/workflows/night-forge-skills-sync-xdg-proof.yml
+          git diff --exit-code "$PRODUCT" HEAD -- crates/skills-sync Cargo.lock
+          pin=1.100.1
+          matches() {
+            local r c
+            r=$(rustup run "$1" rustc --version) || return 1
+            c=$(rustup run "$1" cargo --version) || return 1
+            [[ "$r" == "rustc $pin "* && "$c" == "cargo $pin "* ]]
+          }
+          if matches stable 2>/dev/null; then selected=stable; else
+            selected="$pin"
+            matches "$selected" 2>/dev/null || rustup toolchain install "$selected" --profile minimal --no-self-update
+          fi
+          matches "$selected"
+          rustup run "$selected" rustc --version
+          rustup run "$selected" cargo --version
+          rustup component add rustfmt --toolchain "$selected"
+          printf 'RUSTUP_TOOLCHAIN=%s\nCARGO_TARGET_DIR=%s/skills-sync-target\n' "$selected" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Reproduce the defect on the current parent
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+          source=crates/skills-sync/src/lib.rs
+          restore_candidate() { git restore --source="$GITHUB_SHA" --worktree -- "$source"; }
+          trap restore_candidate EXIT
+          git show "$BASE:$source" > "$source"
+          status=0
+          cargo test --locked --offline -p skills-sync --test native_sync xdg_config_home -- --test-threads=1 --nocapture \
+            > "$RUNNER_TEMP/xdg-baseline.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/xdg-baseline.txt"
+          test "$status" -ne 0
+          grep -F "thread 'status_uses_the_same_xdg_config_home_for_discovery_and_explicit_agent_links'" "$RUNNER_TEMP/xdg-baseline.txt"
+          grep -F 'assertion `left == right` failed: empty: discovered roots' "$RUNNER_TEMP/xdg-baseline.txt"
+          grep -E 'test result: FAILED\. .* [1-9][0-9]* failed' "$RUNNER_TEMP/xdg-baseline.txt"
+
+      - name: Verify exact candidate and complete Skills Sync tests
+        run: |
+          set -euo pipefail
+          git diff --exit-code
+          git diff --check "$BASE" HEAD
+          cargo fmt -p skills-sync -- --check
+          cargo test --locked --offline -p skills-sync --test native_sync xdg_config_home -- --test-threads=1 --nocapture | tee "$RUNNER_TEMP/xdg-candidate.txt"
+          grep -F 'test status_uses_the_same_xdg_config_home_for_discovery_and_explicit_agent_links ... ok' "$RUNNER_TEMP/xdg-candidate.txt"
+          cargo test --locked --offline -p skills-sync -- --test-threads=2
