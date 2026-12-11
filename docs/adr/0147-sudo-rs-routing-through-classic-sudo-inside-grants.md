@@ -23,7 +23,7 @@ The stand-in looks, as the invoking real UID and without privilege, at whether m
 - the process runs beneath the coordinator's cgroup, `/system.slice/dev-auth-grants.service`, where every process belongs to a managed job, such as the program of `privilege run`; or
 - a root-owned routing marker under `/run/dev-auth-grants` selects the account or the workload that the process runs in (ADR 0136).
 
-When the look is affirmative, the stand-in executes `/usr/bin/sudo`, the only sudo program that setup accepts in a grant policy, with the identical argv, `argv[0]` included, and the unchanged environment. The plugin and the coordinator then decide the call exactly as they decide a direct `sudo`, with the grant's approval, audit and hard deadline. When the look is negative or fails, the stand-in executes `/usr/bin/sudo-rs` with the same argv and environment. It executes only these absolute paths and never searches `PATH`, so it cannot reach itself. When `/usr/bin/sudo-rs` does not exist, it prints one line and exits 127. Another execution failure exits 126.
+When the look is affirmative, the stand-in executes `/usr/bin/sudo`, the only sudo program that setup accepts in a grant policy, with the identical argv, `argv[0]` included, and the unchanged environment. Rust's `Command::exec` clears the signal mask and resets SIGPIPE to its default before the exec, so apart from that the handoff is unchanged, and both sudo programs set up their own signals. The plugin and the coordinator then decide the call exactly as they decide a direct `sudo`, with the grant's approval, audit and hard deadline. When the look is negative or fails, the stand-in executes `/usr/bin/sudo-rs` with the same argv and environment. It executes only these absolute paths and never searches `PATH`, so it cannot reach itself. When `/usr/bin/sudo-rs` does not exist, it prints one line and exits 127. Another execution failure exits 126.
 
 The stand-in holds no authority. A look that wrongly says yes only gives the call to classic sudo, whose plugin answers native for an unselected account. A look that wrongly says no gives it to sudo-rs, which asks for a password as before.
 
@@ -45,6 +45,7 @@ The plan records the path's current state, and the grant payload records the lin
 - Inside a grant, the command runs with classic sudo's behavior, options and policy, not sudo-rs's.
 - A call to the absolute `/usr/bin/sudo-rs`, or with a `PATH` that puts `/usr/bin` first, bypasses the stand-in and asks for a password.
 - The plugin keeps `/usr/bin/sudo` as the only sudo program that setup accepts.
+- A caller whose real and effective IDs already differ, for example a set-ID wrapper, reaches Dev Auth's set-ID entry guard instead of the stand-in, as calls to the `git` and `gh` launchers already do.
 
 ## Verification
 

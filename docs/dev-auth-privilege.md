@@ -96,7 +96,7 @@ sudo-rs pacman -Syu
 dev-auth privilege run --duration 30m -- /usr/bin/bash /usr/bin/arch-update
 ```
 
-Setup installs the stand-in only on Linux and only with the grant component, and removes it when the component becomes inactive, is restored or is uninstalled. It never replaces a `/usr/local/bin/sudo-rs` that it did not install: planning refuses a file, or a symlink to anything but a Dev Auth release that a setup generation installed, with `refusing to replace an unowned launcher`. Move that file away, or uninstall what installed it, before planning again.
+Setup installs the stand-in only on Linux and only with the grant component, and removes it when the component becomes inactive or is uninstalled. Restoration returns it to its state before the setup that it restores: after an upgrade, that is the link to the previous release. Setup never replaces a `/usr/local/bin/sudo-rs` that it did not install: planning refuses a file, or a symlink to anything but a Dev Auth release that a setup generation installed, with `refusing to replace an unowned launcher`. Move that file away, or uninstall what installed it, before planning again.
 
 Known limits:
 
