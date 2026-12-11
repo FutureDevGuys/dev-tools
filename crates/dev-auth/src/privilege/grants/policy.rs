@@ -6,6 +6,9 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 pub const POLICY_SCHEMA: &str = "dev-auth-administrator-grant-policy-v1";
+/// The only sudo program that setup accepts in a grant policy, and the one
+/// to which the `sudo-rs` stand-in hands a call made inside a grant.
+pub const QUALIFIED_SUDO_PROGRAM: &str = "/usr/bin/sudo";
 /// Product-selected external output budget, excluding internal graph pipe edges.
 pub const MAX_PLAN_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_PLAN_SUPPLEMENTARY_GROUPS: usize = 64;
@@ -192,7 +195,7 @@ impl Policy {
         Self {
             schema: POLICY_SCHEMA.to_owned(),
             subjects: Vec::new(),
-            sudo_program: OsString::from("/usr/bin/sudo"),
+            sudo_program: OsString::from(QUALIFIED_SUDO_PROGRAM),
             plans: BTreeMap::new(),
             operations: BTreeMap::new(),
         }

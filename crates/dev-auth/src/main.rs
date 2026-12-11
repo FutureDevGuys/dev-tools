@@ -2490,6 +2490,7 @@ fn launcher_invocation() -> Option<std::ffi::OsString> {
             name,
             "git"
                 | "gh"
+                | "sudo-rs"
                 | "git-dev-auth"
                 | "gh-dev-auth"
                 | "git-credential-dev-auth"
@@ -2618,6 +2619,10 @@ fn main() {
         {
             Ok(grant_cli::payload(std::env::args_os().skip(2).collect()))
         }
+        // The stand-in ignores the private child markers: a git or gh child
+        // may run a command that calls sudo-rs (ADR 0147).
+        #[cfg(target_os = "linux")]
+        ("sudo-rs", _, _) => Ok(dev_auth::privilege::grants::sudo_rs::run()),
         #[cfg(target_os = "linux")]
         ("dev-auth-maintenance-helper", false, false) => Ok(dev_auth::privilege::cli::private(
             std::env::args_os().skip(1).collect(),
