@@ -23,8 +23,17 @@ fn parse_selectors(raw: &str) -> BTreeSet<String> {
     raw.split(',')
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(str::to_ascii_lowercase)
+        .map(normalize_task_selector)
         .collect()
+}
+
+pub(crate) fn normalize_task_selector(value: &str) -> String {
+    // Qualified task IDs are exact; bare selectors retain legacy case folding.
+    if value.contains('/') {
+        value.to_owned()
+    } else {
+        value.to_ascii_lowercase()
+    }
 }
 
 #[cfg(test)]
