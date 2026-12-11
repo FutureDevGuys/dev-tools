@@ -55,10 +55,9 @@ pub struct AdapterConfig {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct GcConfig {
-    pub min_free_bytes: u64,
-    pub target_free_bytes: u64,
-    /// Most disposable cache to keep. Unset means [`GcConfig::size_limit`]'s
-    /// share of the volume, never unlimited.
+    /// Unset sizes are shares of the volume; see [`GcConfig::limits`].
+    pub min_free_bytes: Option<u64>,
+    pub target_free_bytes: Option<u64>,
     pub max_bytes: Option<u64>,
     pub stale_after_days: u64,
     /// Entries used this recently go only when the volume is nearly full.
@@ -144,8 +143,8 @@ impl Default for AdapterConfig {
 impl Default for GcConfig {
     fn default() -> Self {
         Self {
-            min_free_bytes: 50 * 1024 * 1024 * 1024,
-            target_free_bytes: 100 * 1024 * 1024 * 1024,
+            min_free_bytes: None,
+            target_free_bytes: None,
             max_bytes: None,
             stale_after_days: 120,
             pressure_min_age_hours: 4,
@@ -155,20 +154,51 @@ impl Default for GcConfig {
     }
 }
 
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// What collection aims for on one volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GcLimits {
+    /// The disposable cache is kept under this size.
+    pub size: u64,
+    /// Less free space than this starts a collection of the oldest entries.
+    pub min_free: u64,
+    /// Such a collection stops at this much free space.
+    pub target_free: u64,
+    /// Below this much free space, recent entries go as well.
+    pub critical_free: u64,
+}
+
 impl GcConfig {
-    /// The size the disposable cache is kept under: the configured limit, or a
-    /// quarter of the volume up to 64 GiB.
-    pub fn size_limit(&self, volume_bytes: u64) -> u64 {
-        self.max_bytes
-            .unwrap_or_else(|| (volume_bytes / 4).min(64 * 1024 * 1024 * 1024))
+    /// The configured sizes, and for each unset one a share of the volume that
+    /// suits a small laptop disk as well as a large drive.
+    pub fn limits(&self, volume_bytes: u64) -> GcLimits {
+        let min_free = self
+            .min_free_bytes
+            .unwrap_or_else(|| (volume_bytes / 10).min(50 * GIB));
+        GcLimits {
+            size: self
+                .max_bytes
+                .unwrap_or_else(|| (volume_bytes / 4).min(64 * GIB)),
+            min_free,
+            target_free: self
+                .target_free_bytes
+                .unwrap_or_else(|| (volume_bytes / 5).min(100 * GIB))
+                .max(min_free),
+            critical_free: min_free.min(volume_bytes / 4).min(10 * GIB),
+        }
     }
 
-    /// Below this much free space, recent entries go as well: the configured
-    /// minimum, up to a quarter of the volume or 10 GiB.
-    pub fn critical_free_bytes(min_free_bytes: u64, volume_bytes: u64) -> u64 {
-        min_free_bytes
-            .min(volume_bytes / 4)
-            .min(10 * 1024 * 1024 * 1024)
+    /// Earlier releases wrote every default into the file they created. Those
+    /// exact values were never a choice, and they do not suit every volume.
+    fn forget_written_defaults(&mut self) {
+        if self.min_free_bytes == Some(50 * GIB) && self.target_free_bytes == Some(100 * GIB) {
+            self.min_free_bytes = None;
+            self.target_free_bytes = None;
+        }
+        if self.max_bytes.is_none() && self.pressure_min_age_hours == 24 {
+            self.pressure_min_age_hours = Self::default().pressure_min_age_hours;
+        }
     }
 }
 
@@ -199,7 +229,8 @@ impl Config {
     }
 
     pub fn parse(raw: &str) -> Result<Self> {
-        let config: Self = toml::from_str(raw).context("parse dev-cache TOML")?;
+        let mut config: Self = toml::from_str(raw).context("parse dev-cache TOML")?;
+        config.gc.forget_written_defaults();
         config.validate()?;
         Ok(config)
     }
@@ -245,7 +276,12 @@ impl Config {
         if self.enabled && self.root.is_none() {
             bail!("enabled routing requires root");
         }
-        if self.gc.target_free_bytes < self.gc.min_free_bytes {
+        if self
+            .gc
+            .target_free_bytes
+            .zip(self.gc.min_free_bytes)
+            .is_some_and(|(target, minimum)| target < minimum)
+        {
             bail!("gc.target_free_bytes must be at least gc.min_free_bytes");
         }
         if self.maintenance.interval_hours == 0 {
@@ -259,7 +295,19 @@ impl Config {
             fs::create_dir_all(parent)?;
         }
         let temporary = path.with_extension(format!("dev-cache-partial-{}", std::process::id()));
-        fs::write(&temporary, toml::to_string_pretty(self)?)?;
+        // Only choices are written, so later releases can improve defaults.
+        let mut chosen = toml::Table::try_from(self)?;
+        let defaults = toml::Table::try_from(Self::default())?;
+        chosen.retain(|key, value| {
+            if let (Some(table), Some(toml::Value::Table(default))) =
+                (value.as_table_mut(), defaults.get(key))
+            {
+                table.retain(|key, value| default.get(key) != Some(value));
+                return !table.is_empty();
+            }
+            key == "version" || key == "enabled" || defaults.get(key) != Some(value)
+        });
+        fs::write(&temporary, toml::to_string_pretty(&chosen)?)?;
         fs::rename(&temporary, path)
             .with_context(|| format!("publish dev-cache configuration {}", path.display()))
     }

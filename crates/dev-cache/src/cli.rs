@@ -2754,10 +2754,11 @@ fn maybe_automatic_gc(root: &RootHandle, config: &Config, before_command: bool) 
     let recorded = |key: &str| previous.as_ref().and_then(|value| value[key].as_u64());
     let since = |time: u64| now_unix().saturating_sub(time);
     if gc::free_space_short(root, &config.gc).unwrap_or(false) {
+        let min_free = gc::limits(root, &config.gc).map_or(0, |limits| limits.min_free);
         // A pass that restored the minimum leaves nothing to wait for. One that
         // could not is repeated at most a tenth of the time, so a volume that
         // other files fill does not slow every command down.
-        let settled = recorded("free_after").is_some_and(|free| free >= config.gc.min_free_bytes);
+        let settled = recorded("free_after").is_some_and(|free| free >= min_free);
         if !settled
             && recorded("last_attempt_unix")
                 .is_some_and(|last| since(last) < recorded("took_ms").unwrap_or(0) / 100)
@@ -2778,13 +2779,13 @@ fn maybe_automatic_gc(root: &RootHandle, config: &Config, before_command: bool) 
             outcome = run_automatic_gc(root, config, true);
         }
         if let Ok(Some(report)) = outcome {
-            if report.free_after < config.gc.min_free_bytes {
+            if report.free_after < min_free {
                 let gib = |bytes: u64| bytes as f64 / (1_u64 << 30) as f64;
                 eprintln!(
                     "dev-cache: {} has {:.1} GiB free, below its {:.1} GiB minimum, with nothing idle left to clear. Running commands hold {:.1} GiB of cache; the rest of the volume is not Dev Cache's.",
                     root.root.display(),
                     gib(report.free_after),
-                    gib(config.gc.min_free_bytes),
+                    gib(min_free),
                     gib(report.in_use_bytes),
                 );
             }

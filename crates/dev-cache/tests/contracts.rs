@@ -726,8 +726,8 @@ fn garbage_collection_removes_artifact_objects_and_metadata_as_one_action() {
         .join("artifacts/metadata")
         .join(format!("{}.json", record.digest));
     let mut policy = Config::default().gc;
-    policy.min_free_bytes = 0;
-    policy.target_free_bytes = 0;
+    policy.min_free_bytes = Some(0);
+    policy.target_free_bytes = Some(0);
 
     let report = gc::collect(
         &root,
@@ -3069,8 +3069,8 @@ fn garbage_collection_removes_idle_entries_and_keeps_active_ones() {
         .into_active(&active_ids)
         .expect("resource-specific active lease");
     let mut policy = Config::default().gc;
-    policy.min_free_bytes = 0;
-    policy.target_free_bytes = 0;
+    policy.min_free_bytes = Some(0);
+    policy.target_free_bytes = Some(0);
     let overrides = GcOverrides {
         stale_after_days: Some(0),
         ..GcOverrides::default()
@@ -3739,8 +3739,8 @@ fn garbage_collection_recovers_committed_transactional_trash() {
     .expect("journal");
 
     let mut policy = Config::default().gc;
-    policy.min_free_bytes = 0;
-    policy.target_free_bytes = 0;
+    policy.min_free_bytes = Some(0);
+    policy.target_free_bytes = Some(0);
     let report =
         gc::collect(&root, &policy, 120, &GcOverrides::default(), true).expect("recover trash");
     assert!(report.complete);
@@ -3774,8 +3774,8 @@ fn garbage_collection_rolls_back_uncommitted_transactional_trash() {
     )
     .expect("journal");
     let mut policy = Config::default().gc;
-    policy.min_free_bytes = 0;
-    policy.target_free_bytes = 0;
+    policy.min_free_bytes = Some(0);
+    policy.target_free_bytes = Some(0);
 
     let report =
         gc::collect(&root, &policy, 120, &GcOverrides::default(), true).expect("recover trash");
@@ -3842,8 +3842,8 @@ fn bounded_automatic_collection_reports_remaining_work_until_drained() {
     };
 
     let mut policy = Config::default().gc;
-    policy.min_free_bytes = 0;
-    policy.target_free_bytes = 0;
+    policy.min_free_bytes = Some(0);
+    policy.target_free_bytes = Some(0);
     let first =
         gc::collect(&root, &policy, 120, &overrides, true).expect("first bounded collection");
     assert!(!first.complete);
@@ -3861,8 +3861,8 @@ fn collection_reports_an_unattainable_space_target_without_false_failure() {
     let root = RootHandle::initialize(&temp.path().join("cache-root")).expect("cache root");
     fs::write(root.shared().join("unmanaged"), b"state").expect("uncataloged cache data");
     let mut policy = Config::default().gc;
-    policy.min_free_bytes = 0;
-    policy.target_free_bytes = 0;
+    policy.min_free_bytes = Some(0);
+    policy.target_free_bytes = Some(0);
     policy.max_bytes = Some(0);
 
     let report = gc::collect(&root, &policy, 120, &GcOverrides::default(), true)

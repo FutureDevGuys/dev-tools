@@ -100,8 +100,8 @@ impl Fixture {
             root: Some(root.root.clone()),
             ..Config::default()
         };
-        config.gc.min_free_bytes = 0;
-        config.gc.target_free_bytes = 0;
+        config.gc.min_free_bytes = Some(0);
+        config.gc.target_free_bytes = Some(0);
         fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
         let path = std::env::join_paths([
             intercepts.clone(),
@@ -292,7 +292,7 @@ fn pressure_detection_preserves_free_space_and_size_thresholds() {
     let fixture = Fixture::new();
     fs::write(fixture.root.shared().join("payload"), b"payload").unwrap();
     let mut policy = Config::default().gc;
-    policy.min_free_bytes = 0;
+    policy.min_free_bytes = Some(0);
     policy.max_bytes = None;
     assert!(!dev_cache::gc::pressure_needed(&fixture.root, &policy).unwrap());
     policy.max_bytes = Some(0);
@@ -300,7 +300,7 @@ fn pressure_detection_preserves_free_space_and_size_thresholds() {
     policy.max_bytes = Some(u64::MAX);
     assert!(!dev_cache::gc::pressure_needed(&fixture.root, &policy).unwrap());
     policy.max_bytes = None;
-    policy.min_free_bytes = u64::MAX;
+    policy.min_free_bytes = Some(u64::MAX);
     assert!(dev_cache::gc::pressure_needed(&fixture.root, &policy).unwrap());
 }
 

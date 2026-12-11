@@ -24,8 +24,8 @@ impl Fixture {
         let temp = tempfile::tempdir().unwrap();
         let root = RootHandle::initialize(&temp.path().join("root")).unwrap();
         let mut policy = Config::default().gc;
-        policy.min_free_bytes = 0;
-        policy.target_free_bytes = 0;
+        policy.min_free_bytes = Some(0);
+        policy.target_free_bytes = Some(0);
         Self {
             _temp: temp,
             root,
@@ -70,24 +70,68 @@ impl Fixture {
 }
 
 #[test]
-fn the_default_limit_is_a_share_of_the_volume_and_never_unlimited() {
-    let policy = Config::default().gc;
+fn unset_limits_are_shares_of_the_volume() {
     let gib = 1_u64 << 30;
-    assert_eq!(policy.max_bytes, None);
-    assert_eq!(policy.size_limit(100 * gib), 25 * gib);
-    assert_eq!(policy.size_limit(3_000 * gib), 64 * gib);
+    let limits = |policy: &GcConfig, volume: u64| {
+        let limits = policy.limits(volume * gib);
+        [
+            limits.size,
+            limits.min_free,
+            limits.target_free,
+            limits.critical_free,
+        ]
+        .map(|bytes| bytes / gib)
+    };
+    let policy = Config::default().gc;
+    // Size limit, minimum, target and critical free space, in whole GiB.
+    assert_eq!(limits(&policy, 100), [25, 10, 20, 10]);
+    assert_eq!(limits(&policy, 240), [60, 24, 48, 10]);
+    assert_eq!(limits(&policy, 3_000), [64, 50, 100, 10]);
+    assert_eq!(limits(&policy, 20), [5, 2, 4, 2]);
     let configured = GcConfig {
-        max_bytes: Some(7),
+        max_bytes: Some(7 * gib),
+        min_free_bytes: Some(30 * gib),
         ..policy
     };
-    assert_eq!(configured.size_limit(3_000 * gib), 7);
-    // A volume smaller than the default minimum can still keep recent entries.
+    assert_eq!(limits(&configured, 100), [7, 30, 30, 10]);
+}
+
+#[test]
+fn a_new_configuration_holds_only_choices_and_old_written_defaults_are_not_choices() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.toml");
+    let mut config = Config {
+        root: Some(temp.path().join("root")),
+        ..Config::default()
+    };
+    config.write_atomic(&path).unwrap();
+    let written = fs::read_to_string(&path).unwrap();
     assert_eq!(
-        GcConfig::critical_free_bytes(50 * gib, 3_000 * gib),
-        10 * gib
+        written
+            .lines()
+            .map(|line| line.split(" =").next().unwrap())
+            .collect::<Vec<_>>(),
+        ["enabled", "root", "version"]
     );
-    assert_eq!(GcConfig::critical_free_bytes(50 * gib, 8 * gib), 2 * gib);
-    assert_eq!(GcConfig::critical_free_bytes(2 * gib, 100 * gib), 2 * gib);
+    assert_eq!(Config::parse(&written).unwrap(), config);
+
+    config.gc.max_bytes = Some(5);
+    config.write_atomic(&path).unwrap();
+    assert_eq!(
+        Config::parse(&fs::read_to_string(&path).unwrap()).unwrap(),
+        config
+    );
+
+    let older = |gc: &str| {
+        Config::parse(&format!("version = 2\nenabled = false\n[gc]\n{gc}"))
+            .unwrap()
+            .gc
+    };
+    let written_by_0_1_14 = "min_free_bytes = 53687091200\ntarget_free_bytes = 107374182400\nstale_after_days = 120\npressure_min_age_hours = 24\norphan_grace_days = 7\ntemp_grace_hours = 24\n";
+    assert_eq!(older(written_by_0_1_14), Config::default().gc);
+    let chosen = older("min_free_bytes = 8589934592\ntarget_free_bytes = 17179869184\n");
+    assert_eq!(chosen.min_free_bytes, Some(8 << 30));
+    assert_eq!(chosen.target_free_bytes, Some(16 << 30));
 }
 
 #[test]
@@ -129,9 +173,9 @@ fn a_size_limit_spares_recent_entries_and_a_nearly_full_volume_does_not() {
     let volume = fs2::total_space(&fixture.root.root).unwrap();
     let free = fs2::available_space(&fixture.root.root).unwrap();
     fixture.policy.max_bytes = Some(u64::MAX);
-    fixture.policy.min_free_bytes = u64::MAX;
-    fixture.policy.target_free_bytes = u64::MAX;
-    let critical = GcConfig::critical_free_bytes(u64::MAX, volume);
+    fixture.policy.min_free_bytes = Some(u64::MAX);
+    fixture.policy.target_free_bytes = Some(u64::MAX);
+    let critical = fixture.policy.limits(volume).critical_free;
     fixture.collect();
     assert_eq!(recent.exists(), free >= critical);
 }

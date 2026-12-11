@@ -83,8 +83,8 @@ impl Fixture {
         };
         config.maintenance.automatic = false;
         config.sccache.cache_size = Some("2G".to_owned());
-        config.gc.min_free_bytes = 0;
-        config.gc.target_free_bytes = 0;
+        config.gc.min_free_bytes = Some(0);
+        config.gc.target_free_bytes = Some(0);
         let config_path = temporary.path().join("config.toml");
         fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
         let path = std::env::join_paths([&intercepts, &upstream]).unwrap();

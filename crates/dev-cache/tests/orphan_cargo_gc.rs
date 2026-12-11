@@ -63,8 +63,8 @@ impl Fixture {
             id: ids[0].clone(),
             policy: Config::default().gc,
         };
-        fixture.policy.min_free_bytes = 0;
-        fixture.policy.target_free_bytes = 0;
+        fixture.policy.min_free_bytes = Some(0);
+        fixture.policy.target_free_bytes = Some(0);
         fixture.policy.max_bytes = None;
         let old = now_unix() - 8 * 86_400;
         fixture.owner(|record| {

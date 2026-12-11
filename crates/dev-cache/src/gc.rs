@@ -12,7 +12,7 @@ use walkdir::WalkDir;
 
 use crate::artifacts::{self, ArtifactRecord};
 use crate::cargo_intercept;
-use crate::config::GcConfig;
+use crate::config::{GcConfig, GcLimits};
 use crate::lease::{
     active_resource_ids, observe_active_resource_ids, CollectorLock, EntryClaim, RootLease,
 };
@@ -117,9 +117,13 @@ struct TrashJournal {
     created_unix: u64,
 }
 
+pub(crate) fn limits(root: &RootHandle, policy: &GcConfig) -> Result<GcLimits> {
+    Ok(policy.limits(fs2::total_space(&root.root)?))
+}
+
 /// Whether the volume is below its free-space minimum. Cheap: one filesystem call.
 pub fn free_space_short(root: &RootHandle, policy: &GcConfig) -> Result<bool> {
-    Ok(fs2::available_space(&root.root)? < policy.min_free_bytes)
+    Ok(fs2::available_space(&root.root)? < limits(root, policy)?.min_free)
 }
 
 /// Whether another process is collecting right now.
@@ -132,7 +136,7 @@ pub fn size_limit_exceeded(root: &RootHandle, policy: &GcConfig) -> Result<bool>
     let disposable = crate::space::measure_paths_with_progress(root, &[], |_| {})
         .map_err(anyhow::Error::msg)?
         .disposable;
-    Ok(disposable > policy.size_limit(fs2::total_space(&root.root)?))
+    Ok(disposable > limits(root, policy)?.size)
 }
 
 pub fn pressure_needed(root: &RootHandle, policy: &GcConfig) -> Result<bool> {
@@ -288,14 +292,20 @@ fn collect_with_lease(
     let stale_days = overrides
         .stale_after_days
         .unwrap_or(policy.stale_after_days);
-    let min_free = overrides.min_free_bytes.unwrap_or(policy.min_free_bytes);
-    let target_free = overrides
-        .target_free_bytes
-        .unwrap_or(policy.target_free_bytes);
-    let size_limit = match overrides.max_bytes {
-        Some(limit) => limit,
-        None => policy.size_limit(fs2::total_space(&root.root)?),
-    };
+    let GcLimits {
+        size: size_limit,
+        min_free,
+        target_free,
+        critical_free: floor,
+    } = limits(
+        root,
+        &GcConfig {
+            max_bytes: overrides.max_bytes.or(policy.max_bytes),
+            min_free_bytes: overrides.min_free_bytes.or(policy.min_free_bytes),
+            target_free_bytes: overrides.target_free_bytes.or(policy.target_free_bytes),
+            ..policy.clone()
+        },
+    )?;
     let now = now_unix();
     let active_resource_ids = if apply {
         active_resource_ids(root)?
@@ -368,7 +378,6 @@ fn collect_with_lease(
         0
     };
     let needed = needed_for_free.max(needed_for_size);
-    let floor = GcConfig::critical_free_bytes(min_free, fs2::total_space(&root.root)?);
     let critical = if free_before < floor {
         // Clear past the floor, or the next command starts right at it.
         (2 * floor).saturating_sub(free_before)
