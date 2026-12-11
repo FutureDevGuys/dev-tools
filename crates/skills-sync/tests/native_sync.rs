@@ -212,7 +212,10 @@ fn sync_reports_changed_hashes_and_retains_applied_updates_on_inventory_failure(
         changed["updated_skill_hashes"],
         json!([{"scope":"global","name":"tracked","before":"a".repeat(64),"after":"b".repeat(64)}])
     );
-    assert!(fixture.payload(&["sync"]).get("updated_skill_hashes").is_none());
+    assert!(fixture
+        .payload(&["sync"])
+        .get("updated_skill_hashes")
+        .is_none());
 
     let fixture = Fixture::new();
     for flag in ["change-hash", "fail-list-after-update"] {
