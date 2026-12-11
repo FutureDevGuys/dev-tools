@@ -798,3 +798,50 @@ fn toml_comment_directives_ignore_assignment_comments_inside_arrays() {
     assert_eq!(parsed["actual"]["added"].as_bool(), Some(true));
     assert!(parsed["actual"].get("disabled").is_none());
 }
+
+#[cfg(windows)]
+#[test]
+fn edit_while_publication_waits_for_a_writer_survives_the_retry() {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let target = root.join("config.json");
+    fs::write(&target, br#"{"local":1}"#).unwrap();
+    fs::write(root.join("source.json"), br#"{"managed":2}"#).unwrap();
+    // Like a running editor, allow readers but prevent the final rename.
+    let mut editor = fs::OpenOptions::new()
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&target)
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sync-configs"))
+        .current_dir(root)
+        .args(["json-overlay", "source.json", "config.json"])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !fs::read_dir(root).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".sync-configs-overlay-tmp-")
+    }) {
+        if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("publication never reached staging");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    editor.write_all(br#"{"local":3}"#).unwrap();
+    editor.sync_all().unwrap();
+    drop(editor);
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    assert_eq!(fs::read(&target).unwrap(), br#"{"local":3}"#);
+}

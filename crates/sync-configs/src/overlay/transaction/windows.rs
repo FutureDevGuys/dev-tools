@@ -370,6 +370,25 @@ impl Directory {
         Ok(Some(AtomicDocument { bytes, identity }))
     }
 
+    // Windows refuses MoveFileExW over an open destination, even with delete sharing.
+    // Exclude writers during each fresh check and close the handle before the operation.
+    fn recheck(&self, name: &OsStr, expected: &ArtifactIdentity) -> io::Result<()> {
+        let _guard = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(self.path.join(name))?;
+        let current = self
+            .read_regular(name, expected.length, true)
+            .map_err(io::Error::other)?;
+        if current.as_ref().map(|doc| &doc.identity) != Some(expected) {
+            return Err(io::Error::other(
+                "overlay document changed before publication",
+            ));
+        }
+        Ok(())
+    }
+
     fn publish(
         &self,
         name: &OsStr,
@@ -415,6 +434,9 @@ impl Directory {
                 flags |= MOVEFILE_REPLACE_EXISTING;
             }
             retry(|| {
+                if let Some(identity) = expected {
+                    self.recheck(name, identity)?;
+                }
                 // SAFETY: both arguments are NUL-terminated and outlive the call.
                 let moved = unsafe {
                     MoveFileExW(
@@ -455,8 +477,11 @@ impl Directory {
             if current.identity != *expected {
                 bail!("held document removal does not match expected content");
             }
-            retry(|| fs::remove_file(self.path.join(name)))
-                .context("remove exact held document")?;
+            retry(|| {
+                self.recheck(name, expected)?;
+                fs::remove_file(self.path.join(name))
+            })
+            .context("remove exact held document")?;
         }
         self.sync()?;
         self.validate()?;

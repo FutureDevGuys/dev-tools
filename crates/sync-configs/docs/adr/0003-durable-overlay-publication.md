@@ -115,7 +115,7 @@ private temporary beside the leaf, copies the replaced file's owner and DACL
 onto it, flushes it, replaces the leaf with a write-through `MoveFileExW`, and
 then flushes the directory. `MoveFileExW` and file removal retry a bounded
 number of times on access-denied or sharing-violation and return the last
-error. Replacement does not preserve file attributes or alternate data
+error. Each retry rechecks the expected bytes while excluding other writers. Windows requires closing the destination handle before the rename, so the final path operation still has a race with another writer. Replacement does not preserve file attributes or alternate data
 streams. Replacement is atomic on NTFS and ReFS only; FAT and exFAT volumes are
 not atomic and are not refused. A new file inherits its parent's ACL, which is
 not audited, and the journal's mode/group fields carry fixed values.
