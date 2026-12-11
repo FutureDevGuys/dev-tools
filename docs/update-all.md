@@ -118,7 +118,7 @@ changes or new rollback eligibility. Its current accepted root, strict custody,
 durable recovery and normal-cleanup protection contract is documented in
 [offline bundles](update-all-offline-bundles.md#retain-a-historical-artifact-without-activation).
 
-If GitHub's release list temporarily omits the root or manifest assets for the newest stable product tag while the canonical downloads exist, Update All uses only those fixed canonical URLs and still authenticates the downloaded bytes before reporting a release or changing an installation. Duplicate named assets and missing downloads remain failures; it never silently selects an older version. [ADR 0024](../crates/update-all/docs/adr/0024-canonical-release-assets-after-incomplete-index.md) owns this bounded discovery fallback.
+Update All reads every page of GitHub's release list, so the number of published releases does not limit updates. If GitHub's release list temporarily omits the root or manifest assets for the newest stable product tag while the canonical downloads exist, Update All uses only those fixed canonical URLs and still authenticates the downloaded bytes before reporting a release or changing an installation. Duplicate named assets and missing downloads remain failures; it never silently selects an older version. [ADR 0024](../crates/update-all/docs/adr/0024-canonical-release-assets-after-incomplete-index.md) owns this bounded discovery fallback.
 
 The supported product values are `update-all`, `dev-cache`, `sync-configs`, and `skills-sync`. The existing `update-all self ...` commands are the direct self-management surface for the updater itself.
 

@@ -15,8 +15,8 @@ use clap::{Args, ValueEnum};
 use dev_tools_command::{run_prepared_bounded_command, HeldExecutable};
 #[cfg(target_os = "linux")]
 use dev_tools_release::{
-    fetch_https, verify_artifact_bytes, verify_release_set_metadata, ArtifactUrlPolicy,
-    HttpsPolicy, ReleaseAuthority, ReleaseMetadata,
+    fetch_https, product_artifact_url_policy, product_https_policy, verify_artifact_bytes,
+    verify_release_set_metadata, ReleaseAuthority, ReleaseMetadata,
 };
 #[cfg(target_os = "linux")]
 use serde::Deserialize;
@@ -276,17 +276,9 @@ impl PublicationCommands for ExactPublicationCommands {
     }
 
     fn anonymous_get(&mut self, url: &str, limit: u64) -> Result<Vec<u8>> {
-        let policy = HttpsPolicy {
-            allowed_hosts: BTreeSet::from([
-                "github.com".into(),
-                "objects.githubusercontent.com".into(),
-                "github-releases.githubusercontent.com".into(),
-                "release-assets.githubusercontent.com".into(),
-            ]),
-            max_redirects: 3,
-            timeout: Duration::from_secs(30),
-            user_agent: "release-admin/0.1".into(),
-        };
+        // Public assets never come from the API host.
+        let mut policy = product_https_policy("release-admin/0.1".into());
+        policy.allowed_hosts.remove("api.github.com");
         Ok(fetch_https(url, &policy, limit, None)?.bytes)
     }
 }
@@ -393,10 +385,7 @@ fn load_product_release(
             product: product.to_owned(),
             accepted_manifest_schemas: super::manifest_policy::accepted_schemas(product),
             target: target.clone(),
-            artifact_url: ArtifactUrlPolicy::GitHubRelease {
-                owner: "FutureDevGuys".into(),
-                repository: "dev-tools".into(),
-            },
+            artifact_url: product_artifact_url_policy(),
             require_source_commit: true,
             engine_protocol: 1,
         },

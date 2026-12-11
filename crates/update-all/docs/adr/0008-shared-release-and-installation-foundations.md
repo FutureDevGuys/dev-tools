@@ -40,7 +40,7 @@ Release and installation defects have a wider product impact, so the shared crat
 
 ## Verification
 
-The shared release suite covers manifest v1 and v2, source binding, revoked keys, incorrect URLs, artifact tampering, stable selection, rollback, and equivocation. The shared installation suite covers nofollow traversal, hardlinks, collisions, atomic publication, receipt integrity, serialized mutation, and owned-only uninstall. The migrated update-all behavior remains covered by `product_release_resolution_uses_latest_stable_matching_tag`, `authorized_manifest_signature_is_accepted`, `revoked_release_key_is_rejected`, `rollback_and_equivocation_are_rejected`, `artifact_integrity_requires_exact_length_and_hash`, and `candidate_health_requires_the_signed_version`.
+The shared release suite covers manifest v1 and v2, source binding, revoked keys, incorrect URLs, artifact tampering, stable selection, rollback, and equivocation. The shared installation suite covers nofollow traversal, hardlinks, collisions, atomic publication, receipt integrity, serialized mutation, and owned-only uninstall. The migrated update-all behavior remains covered by `the_published_list_is_used_and_a_release_listed_without_assets_stays_the_newest`, `authorized_manifest_signature_is_accepted`, `revoked_release_key_is_rejected`, `rollback_and_equivocation_are_rejected`, `artifact_integrity_requires_exact_length_and_hash`, and `candidate_health_requires_the_signed_version`.
 
 ## Runtime acceptance
 

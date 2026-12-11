@@ -85,10 +85,7 @@ pub(super) fn candidate_authority() -> ReleaseAuthority {
         product: Product::UpdateAll.id().into(),
         accepted_manifest_schemas: vec!["dev-tools-product-v2".into()],
         target: target_id(),
-        artifact_url: ArtifactUrlPolicy::GitHubRelease {
-            owner: "FutureDevGuys".into(),
-            repository: "dev-tools".into(),
-        },
+        artifact_url: product_artifact_url_policy(),
         require_source_commit: true,
         engine_protocol: ENGINE_PROTOCOL,
     }

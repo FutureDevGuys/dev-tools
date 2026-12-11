@@ -14,7 +14,7 @@ GitHub's public release list and tag-summary endpoints can report an empty embed
 
 ## Decision
 
-Update All still selects the greatest stable product-scoped SemVer tag from bounded anonymous GitHub release metadata. When that selected release's list view omits one of the fixed root-document or product-manifest assets, it constructs only the missing URL from the product-owned canonical GitHub release-download base, the selected tag and the fixed asset name. Duplicate named assets remain an error, and it never downgrades to an older release just because the newest listing is incomplete. The shared release selector accepts the canonical base as an explicit typed input; it contains no product or repository branch.
+Update All still selects the greatest stable product-scoped SemVer tag from bounded anonymous GitHub release metadata. When that selected release's list view omits one of the fixed root-document or product-manifest assets, it constructs only the missing URL from the product-owned canonical GitHub release-download base, the selected tag and the fixed asset name. Duplicate named assets remain an error, and it never downgrades to an older release just because the newest listing is incomplete. The shared release selector accepts the canonical base as an explicit typed input; it contains no product or repository branch. `dev-tools-release`'s `latest_product_release` supplies that base together with the list address and the admitted hosts, and Dev Auth finds its releases through the same function, so both products repair an incomplete listing the same way.
 
 The canonical URL is HTTPS, rejects authority credentials, query and fragment input, and percent-encodes the tag as one path segment. The existing HTTPS host/redirect admission runs before contact. Fetching a nonexistent asset still fails; fetched root and manifest bytes still require normal signature, source-binding, anti-rollback and artifact-URL verification before an update. This is metadata-discovery repair, not permission to accept unsigned or unlisted payload bytes. An exact root/manifest URL override retains its separate existing behavior.
 
@@ -32,7 +32,7 @@ An incomplete list can cause one canonical root/manifest fetch that later fails 
 
 ## Verification
 
-`product_release_resolution_recovers_canonical_urls_from_an_incomplete_index` protects the exact Update All base and latest-version choice; `product_release_resolution_uses_latest_stable_matching_tag` protects existing stable selection. Shared release tests separately reject duplicate required assets and unsafe bases. Source lint, format, product tests, target checks and signed native release acceptance are required.
+The shared test `the_published_list_is_used_and_a_release_listed_without_assets_stays_the_newest` protects the exact list address, the canonical base and the latest stable choice. Shared release tests separately reject duplicate required assets and unsafe bases. Source lint, format, product tests, target checks and signed native release acceptance are required.
 
 ## Runtime acceptance
 
