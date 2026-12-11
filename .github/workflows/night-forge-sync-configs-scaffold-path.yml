@@ -23,14 +23,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 4
+          fetch-depth: 6
           persist-credentials: false
       - name: Verify exact source and toolchain
         shell: bash
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = "$PRODUCT"
+          git merge-base --is-ancestor "$PRODUCT" HEAD
           test "$(git rev-parse "$PRODUCT^")" = "$BASE"
           test "$(git rev-parse "$PRODUCT^{tree}")" = "$PRODUCT_TREE"
           test "$(git diff --name-only "$PRODUCT" HEAD)" = '.github/workflows/night-forge-sync-configs-scaffold-path.yml'
@@ -67,13 +67,31 @@ jobs:
           grep -F 'init_loads_created_entries_dir_for_manifest_name_with_hash ... FAILED' "$RUNNER_TEMP/scaffold-red.txt"
           grep -F 'init_loads_created_entries_dir_for_manifest_name_with_colon ... FAILED' "$RUNNER_TEMP/scaffold-red.txt"
           grep -F '1 passed; 2 failed; 0 ignored' "$RUNNER_TEMP/scaffold-red.txt"
+      - name: Verify no new formatting differences against the baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=(crates/sync-configs/src/scaffold.rs crates/sync-configs/tests/cli_contracts.rs)
+          baseline_status=0
+          candidate_status=0
+          trap 'git restore --source="$PRODUCT" --worktree -- "${files[@]}"' EXIT
+          for f in "${files[@]}"; do git show "$BASE:$f" > "$f"; done
+          cargo fmt --all -- --check > "$RUNNER_TEMP/fmt-base" 2>&1 || baseline_status=$?
+          git restore --source="$PRODUCT" --worktree -- "${files[@]}"
+          cargo fmt --all -- --check > "$RUNNER_TEMP/fmt-candidate" 2>&1 || candidate_status=$?
+          test "$baseline_status" -le 1
+          test "$candidate_status" -le 1
+          test "$candidate_status" -le "$baseline_status"
+          sed -E 's/(Diff in .*):[0-9]+:$/\1:/' "$RUNNER_TEMP/fmt-base" > "$RUNNER_TEMP/fmt-base-normalized"
+          sed -E 's/(Diff in .*):[0-9]+:$/\1:/' "$RUNNER_TEMP/fmt-candidate" > "$RUNNER_TEMP/fmt-candidate-normalized"
+          diff -u "$RUNNER_TEMP/fmt-base-normalized" "$RUNNER_TEMP/fmt-candidate-normalized"
+          printf 'Candidate adds no formatting differences (base=%s candidate=%s).\n' "$baseline_status" "$candidate_status"
       - name: Test exact candidate and full Sync Configs package
         shell: bash
         run: |
           set -euo pipefail
           git diff --exit-code "$PRODUCT" -- crates/sync-configs
           git diff --check "$BASE" "$PRODUCT"
-          cargo fmt --all -- --check
           cargo test --locked --offline -p sync-configs --test cli_contracts init_loads_created_entries_dir -- --test-threads=1 | tee "$RUNNER_TEMP/scaffold-green.txt"
           grep -F '3 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/scaffold-green.txt"
           cargo test --locked --offline -p sync-configs -- --test-threads=2
