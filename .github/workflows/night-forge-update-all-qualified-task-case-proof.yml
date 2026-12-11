@@ -1,0 +1,94 @@
+# Verification branch only; this file is not part of the product change.
+name: Update All exact task-selector verification
+
+on:
+  push:
+    branches:
+      - night-forge/proof-update-all-qualified-task-case-v2
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: github.repository == 'FutureDevGuys/dev-tools' && github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      RUSTUP_DIST_SERVER: https://static.rust-lang.org
+      BASE: 34150f7578645a925d19b3915395c4c01d8de0d6
+      PRODUCT: 019462e97fcb843aa292fd8f2d3c0899fced90bf
+    steps:
+      - name: Check out exact verification sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 4
+          persist-credentials: false
+
+      - name: Verify parent, product scope and pinned Rust
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$PRODUCT"
+          test "$(git rev-parse "$PRODUCT^")" = "$BASE"
+          test "$(git diff --name-only "$PRODUCT" HEAD)" = .github/workflows/night-forge-update-all-qualified-task-case-proof.yml
+          git diff --exit-code "$PRODUCT" HEAD -- crates/update-all Cargo.lock
+          pin=1.100.1
+          matches() {
+            local r c
+            r=$(rustup run "$1" rustc --version) || return 1
+            c=$(rustup run "$1" cargo --version) || return 1
+            [[ "$r" == "rustc $pin "* && "$c" == "cargo $pin "* ]]
+          }
+          if matches stable 2>/dev/null; then selected=stable; else
+            selected="$pin"
+            matches "$selected" 2>/dev/null || rustup toolchain install "$selected" --profile minimal --no-self-update
+          fi
+          matches "$selected"
+          rustup run "$selected" rustc --version
+          rustup run "$selected" cargo --version
+          rustup component add rustfmt --toolchain "$selected"
+          rustup run "$selected" cargo fmt -p update-all -- --check
+          printf 'RUSTUP_TOOLCHAIN=%s\nCARGO_TARGET_DIR=%s/update-all-target\n' "$selected" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Reproduce wrong case selection on the exact parent
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+          mapfile -t source < <(git diff --name-only "$BASE" "$PRODUCT" -- crates/update-all/src)
+          test "${#source[@]}" -gt 0
+          for path in "${source[@]}"; do
+            case "$path" in
+              crates/update-all/src/sections.rs|crates/update-all/src/config.rs) ;;
+              *) printf 'unexpected selector source: %s\n' "$path" >&2; exit 2 ;;
+            esac
+          done
+          restore_candidate() { git restore --source="$GITHUB_SHA" --worktree -- "${source[@]}"; }
+          trap restore_candidate EXIT
+          git restore --source="$BASE" --worktree -- "${source[@]}"
+          status=0
+          cargo test --locked --offline -p update-all --test config_selection qualified_task_selectors_preserve_exact_case -- --test-threads=1 --nocapture \
+            > "$RUNNER_TEMP/selector-baseline.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/selector-baseline.txt"
+          test "$status" -ne 0
+          grep -F "thread 'qualified_task_selectors_preserve_exact_case'" "$RUNNER_TEMP/selector-baseline.txt"
+          grep -F 'qualified task selectors must preserve exact task ID case' "$RUNNER_TEMP/selector-baseline.txt"
+          grep -E 'test result: FAILED\. .* [1-9][0-9]* failed' "$RUNNER_TEMP/selector-baseline.txt"
+
+      - name: Verify candidate CLI, catalog behavior and formatting
+        run: |
+          set -euo pipefail
+          git diff --exit-code
+          git diff --check "$BASE" HEAD
+          cargo test --locked --offline -p update-all --test config_selection qualified_task_selectors_preserve_exact_case -- --test-threads=1 --nocapture | tee "$RUNNER_TEMP/selector-candidate.txt"
+          grep -F 'test qualified_task_selectors_preserve_exact_case ... ok' "$RUNNER_TEMP/selector-candidate.txt"
+          cargo test --locked --offline -p update-all --lib sections::tests -- --test-threads=1
+          cargo test --locked --offline -p update-all --test config_selection -- --test-threads=2
