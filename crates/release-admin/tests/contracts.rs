@@ -208,7 +208,7 @@ fn set_build_constructs_one_exact_source_bound_release_without_python() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn set_build_signs_and_verifies_the_linux_and_windows_candidates_together() {
+fn set_build_rejects_unqualified_windows_bytes_before_signing() {
     assert_set_build(Some(b"Windows release\n"));
 }
 
@@ -438,6 +438,18 @@ fn assert_set_build(windows_bytes: Option<&[u8]>) {
         }
         command
     };
+    if windows_bytes.is_some() {
+        build(&output)
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains(
+                "Windows artifact lacks reviewed reproduction and native acceptance",
+            ));
+        assert!(!signer_marker.exists());
+        assert!(!output.exists());
+        return;
+    }
     let result = build(&output).output().unwrap();
     assert!(
         result.status.success(),
@@ -448,55 +460,13 @@ fn assert_set_build(windows_bytes: Option<&[u8]>) {
     let summary: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(summary["schema"], "release-admin-set-build-v1");
     assert_eq!(summary["source_commit"], source_commit);
-    assert_eq!(summary["controlled_build"], windows_bytes.is_none());
+    assert_eq!(summary["controlled_build"], true);
     assert!(summary.get("reproducible_input").is_none());
     assert_eq!(summary["products"].as_array().unwrap().len(), 1);
     assert_eq!(fs::read(&signer_marker).unwrap(), b"x");
 
     let product = output.join("releases/update-all");
     let artifact = product.join("update-all-1.2.3-linux-x86_64");
-    let windows_name = "update-all-1.2.3-windows-x86_64.exe";
-    if let Some(bytes) = windows_bytes {
-        assert_eq!(
-            summary["products"][0]["windows_artifact"]["artifact"],
-            windows_name
-        );
-        let windows_output = product.join(windows_name);
-        assert_eq!(fs::read(&windows_output).unwrap(), bytes);
-        let mut verify = Command::cargo_bin("release-admin").unwrap();
-        verify
-            .args([
-                "set",
-                "verify",
-                "--product",
-                "update-all",
-                "--source-commit",
-                &source_commit,
-            ])
-            .arg("--root-document")
-            .arg(product.join("dev-tools-root.json"))
-            .arg("--manifest")
-            .arg(product.join("update-all-stable.json"))
-            .arg("--trusted-root-public-key")
-            .arg(&trusted_root)
-            .args([
-                "--artifact",
-                &format!("linux-x86_64={}", artifact.display()),
-            ])
-            .assert()
-            .failure()
-            .stderr(predicate::str::contains(
-                "do not exactly match the signed target set",
-            ));
-        verify
-            .args([
-                "--artifact",
-                &format!("windows-x86_64={}", windows_output.display()),
-            ])
-            .assert()
-            .success()
-            .stdout(predicate::str::contains("\"targets\":2"));
-    }
     let verified = verify_release_bytes(
         &ReleaseBundle {
             root: fs::read(product.join("dev-tools-root.json")).unwrap(),
@@ -533,10 +503,7 @@ fn assert_set_build(windows_bytes: Option<&[u8]>) {
         "dev-tools-root.json",
         "update-all-stable.json",
         "update-all-1.2.3-linux-x86_64",
-    ]
-    .into_iter()
-    .chain(windows_bytes.map(|_| windows_name))
-    {
+    ] {
         assert_eq!(
             fs::read(output.join("releases/update-all").join(name)).unwrap(),
             fs::read(second_output.join("releases/update-all").join(name)).unwrap(),
@@ -1057,31 +1024,40 @@ fn manifest_build_rejects_an_unaccepted_target_before_invoking_the_signer() {
     let artifact = root.path().join("sync-configs.exe");
     fs::write(&artifact, b"artifact").expect("artifact");
 
-    Command::cargo_bin("release-admin")
-        .expect("release-admin binary")
-        .args(["manifest", "build", "--product", "sync-configs"])
-        .args(["--version", "0.2.0", "--source-commit", &"d".repeat(40)])
-        .args(["--generation", "14"])
-        .args([
-            "--artifact",
-            &format!("windows-aarch64={}", artifact.display()),
-        ])
-        .arg("--root-document")
-        .arg(root.path().join("unused-root.json"))
-        .arg("--trusted-root-public-key")
-        .arg(root.path().join("unused-root.pub"))
-        .args(["--release-key-id", "release-0123456789abcdef"])
-        .arg("--signer")
-        .arg(&signer)
-        .args(["--signer-profile", "source-maintenance", "--output"])
-        .arg(root.path().join("sync-configs-stable.json"))
-        .assert()
-        .failure()
-        .stdout("")
-        .stderr(predicate::str::contains(
+    for (target, expected) in [
+        (
+            "windows-aarch64",
             "sync-configs release target is not accepted: windows-aarch64",
-        ));
-
+        ),
+        (
+            "windows-x86_64",
+            "Windows artifact lacks reviewed reproduction and native acceptance",
+        ),
+    ] {
+        Command::cargo_bin("release-admin")
+            .expect("release-admin binary")
+            .args(["manifest", "build", "--product", "sync-configs"])
+            .args(["--version", "0.2.0", "--source-commit", &"d".repeat(40)])
+            .args(["--generation", "14"])
+            .args([
+                "--artifact",
+                &format!("linux-x86_64={}", artifact.display()),
+            ])
+            .args(["--artifact", &format!("{target}={}", artifact.display())])
+            .arg("--root-document")
+            .arg(root.path().join("unused-root.json"))
+            .arg("--trusted-root-public-key")
+            .arg(root.path().join("unused-root.pub"))
+            .args(["--release-key-id", "release-0123456789abcdef"])
+            .arg("--signer")
+            .arg(&signer)
+            .args(["--signer-profile", "source-maintenance", "--output"])
+            .arg(root.path().join("sync-configs-stable.json"))
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains(expected));
+    }
     assert!(
         !signer_marker.exists(),
         "signer must not run for a rejected target"

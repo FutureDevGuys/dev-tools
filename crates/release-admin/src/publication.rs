@@ -415,6 +415,17 @@ fn load_product_release(
         let path = directory.join(&name);
         let artifact = read_bounded_file(&path, ARTIFACT_LIMIT).context("read release artifact")?;
         verify_artifact_bytes(release, &artifact).context("authenticate release artifact")?;
+        if release.target == WINDOWS_X86_64 {
+            super::manifest_policy::require_windows_acceptance(
+                super::manifest_policy::WindowsBuild {
+                    product,
+                    version: &version,
+                    source_commit,
+                    length: release.artifact_length,
+                    sha256: &release.artifact_sha256,
+                },
+            )?;
+        }
         assets.push(Asset {
             path,
             url: release.artifact_url.clone(),
@@ -1241,13 +1252,25 @@ mod tests {
     }
 
     #[test]
+    fn signature_alone_does_not_admit_a_windows_release() {
+        for product in ["update-all", "sync-configs"] {
+            let fixture = fixture_targets(
+                product,
+                &["linux-x86_64", "windows-x86_64"],
+                "dev-tools-product-v2",
+                "1.2.3",
+            );
+            let error =
+                load_release_set(&fixture.release_root, &fixture.trusted_root, SOURCE).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("lacks reviewed reproduction and native acceptance"));
+        }
+    }
+
+    #[test]
     fn authenticated_release_publication_is_idempotent_and_anonymously_verified() {
-        let fixture = fixture_targets(
-            "update-all",
-            &["linux-x86_64", "windows-x86_64"],
-            "dev-tools-product-v2",
-            "1.2.3",
-        );
+        let fixture = fixture("update-all", "linux-x86_64", "dev-tools-product-v2");
         let releases =
             load_release_set(&fixture.release_root, &fixture.trusted_root, SOURCE).unwrap();
         let mut commands = FakeCommands::default();
@@ -1281,14 +1304,12 @@ mod tests {
             [
                 "dev-tools-root.json",
                 "update-all-1.2.3-linux-x86_64",
-                "update-all-1.2.3-windows-x86_64.exe",
                 "update-all-stable.json",
             ]
         );
         for asset in [
             "dev-tools-root.json",
             "update-all-1.2.3-linux-x86_64",
-            "update-all-1.2.3-windows-x86_64.exe",
             "update-all-stable.json",
         ] {
             assert_eq!(

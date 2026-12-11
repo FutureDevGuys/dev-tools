@@ -553,6 +553,24 @@ fn build_manifest(arguments: ManifestBuildArgs) -> Result<()> {
 fn construct_product_manifest(arguments: &ManifestBuildArgs) -> Result<Vec<u8>> {
     let artifacts =
         manifest_artifacts(&arguments.product, &arguments.version, &arguments.artifacts)?;
+    if let Some(windows) = artifacts
+        .iter()
+        .find(|artifact| artifact.target == WINDOWS_X86_64)
+    {
+        if !artifacts
+            .iter()
+            .any(|artifact| artifact.target == "linux-x86_64")
+        {
+            bail!("a Windows release must also include its Linux x86-64 artifact");
+        }
+        manifest_policy::require_windows_acceptance(manifest_policy::WindowsBuild {
+            product: &arguments.product,
+            version: &arguments.version,
+            source_commit: &arguments.source_commit,
+            length: windows.length,
+            sha256: &windows.sha256,
+        })?;
+    }
     let trusted_root = read_bounded_file(&arguments.trusted_root_public_key, 256)
         .context("read trusted root public key")?;
     let trusted_root = std::str::from_utf8(&trusted_root)
