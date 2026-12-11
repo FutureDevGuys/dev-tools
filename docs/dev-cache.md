@@ -53,14 +53,16 @@ The native shell-completion forms `uv generate-shell-completion ...` and `uvx --
 
 Normal routed commands maintain Dev Cache without a timer, daemon, repository hook, or per-project configuration. Compiler aliases and direct `ccache`/`sccache` intercepts are excluded from automatic maintenance: they execute once per compiler invocation and must not synchronously scan unrelated cache trees. They still route caches, publish resource records, hold activity leases and record completed use. Outer routed commands and explicit `dev-cache gc --apply` retain maintenance responsibility; a workload using only compiler intercepts needs explicit collection. See [ADR 0013](adr/0013-compiler-intercept-maintenance-boundary.md).
 
-The cache is always bounded, whatever else is running:
+The cache is always bounded, whatever else is running, and needs no tuning. Unset sizes follow the volume, so the same configuration suits a small laptop disk and a large drive:
 
 | Setting in `[gc]` | Default | Effect |
 |---|---|---|
 | `max_bytes` | a quarter of the volume, up to 64 GiB | The disposable cache is trimmed to a tenth below this size. Final outputs and stored artifacts do not count. |
-| `min_free_bytes`, `target_free_bytes` | 50 GiB, 100 GiB | Below the minimum, the oldest idle entries go until the target is reached. |
+| `min_free_bytes`, `target_free_bytes` | a tenth of the volume up to 50 GiB, a fifth up to 100 GiB | Below the minimum, the oldest idle entries go until the target is reached. |
 | `pressure_min_age_hours` | 4 | Entries used this recently are kept, unless free space is below the minimum (or below a quarter of the volume or 10 GiB, if the minimum is larger). |
 | `stale_after_days`, `orphan_grace_days`, `temp_grace_hours` | 120, 7, 24 | Entries this old go in routine passes, whatever the size. |
+
+`config init-root` writes only the chosen root, so later releases can improve the defaults. Releases up to 0.1.14 wrote every default into the file; their exact values (50 and 100 GiB free, and 24 hours while `max_bytes` is unset) count as unset. Set a different value to override a default.
 
 Before a routed command starts, Dev Cache checks free space and collects if it is short. After the command, it also measures the cache at most every 15 minutes, less often when measuring is slow, and runs a routine pass when `maintenance.interval_hours` has passed. A pass under pressure is bounded by the bytes it needs; a routine pass removes at most 64 entries and continues after the next command. A pass that restored the minimum is repeated as soon as space runs short again, and one that could not is repeated at most a tenth of the time. A command that finds space short while another pass runs waits for that pass, up to 30 seconds.
 

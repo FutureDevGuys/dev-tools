@@ -37,8 +37,8 @@ fn incomplete_size_scan_refuses_collection_actions_in_preview_and_apply() {
         fs::create_dir(&deep).unwrap();
     }
     let mut policy = Config::default().gc;
-    policy.min_free_bytes = 0;
-    policy.target_free_bytes = 0;
+    policy.min_free_bytes = Some(0);
+    policy.target_free_bytes = Some(0);
     let overrides = GcOverrides {
         stale_after_days: Some(0),
         ..GcOverrides::default()
@@ -97,8 +97,8 @@ fn explicit_preview_progress_preserves_one_json_document_and_fixture_inventory()
         root: Some(root.root.clone()),
         ..Config::default()
     };
-    config.gc.min_free_bytes = 0;
-    config.gc.target_free_bytes = 0;
+    config.gc.min_free_bytes = Some(0);
+    config.gc.target_free_bytes = Some(0);
     config.gc.stale_after_days = 0;
     let config_path = temp.path().join("config.toml");
     fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
