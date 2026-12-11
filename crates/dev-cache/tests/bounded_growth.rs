@@ -366,6 +366,58 @@ fn package_caches_are_deleted_whole_without_running_the_recorded_launcher() {
 
 #[cfg(unix)]
 #[test]
+fn an_sccache_cache_is_deleted_unless_its_server_refuses_to_stop() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut fixture = Fixture::new();
+    fixture.policy.max_bytes = Some(1);
+    fixture.policy.pressure_min_age_hours = 0;
+    let cache = fixture.root.shared().join("sccache");
+    // Like sccache, it exits with 2 when there is no server to stop.
+    let sccache = fixture.root.root.join("sccache");
+    fs::write(&sccache, "#!/bin/sh\nexit 2\n").unwrap();
+    fs::set_permissions(&sccache, fs::Permissions::from_mode(0o755)).unwrap();
+    let register = |name: &str, address: String| {
+        let ids = resources::register_routed(
+            &fixture.root,
+            Adapter::Sccache,
+            &HashMap::from([(
+                "SCCACHE_DIR".to_owned(),
+                cache.to_string_lossy().into_owned(),
+            )]),
+            &NativeTool {
+                program: Some(sccache.clone()),
+                environment: [(name.to_owned(), address)].into(),
+                ..NativeTool::default()
+            },
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        resources::complete(&fixture.root, &ids).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("object"), vec![1; 4096]).unwrap();
+    };
+
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port().to_string();
+    register("SCCACHE_SERVER_PORT", port.clone());
+    assert_eq!(fixture.collect().failures.len(), 1);
+    assert!(cache.join("object").exists());
+    drop(server);
+    assert!(fixture.collect().failures.is_empty());
+    assert!(!cache.exists());
+
+    let socket = fixture.root.root.join("server.sock");
+    let server = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    register("SCCACHE_SERVER_UDS", socket.to_string_lossy().into_owned());
+    assert_eq!(fixture.collect().failures.len(), 1);
+    drop(server);
+    assert!(fixture.collect().failures.is_empty());
+    assert!(!cache.exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn unreadable_directories_and_records_do_not_stop_collection() {
     use std::os::unix::fs::PermissionsExt;
     let mut fixture = Fixture::new();
