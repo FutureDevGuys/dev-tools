@@ -63,9 +63,15 @@ impl Repository {
         let identity = blake3::hash(seed.as_bytes()).to_hex().to_string();
         let cache_dir = root.repos().join(&identity[..2]).join(&identity);
         let record_path = cache_dir.join("identity.json");
-        if record_path.exists() {
-            let record: IdentityRecord = serde_json::from_slice(&fs::read(&record_path)?)
-                .context("parse repository identity")?;
+        // A collection may be removing this workspace; then it starts afresh.
+        let existing = match fs::read(&record_path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("read repository identity"),
+        };
+        if let Some(bytes) = existing {
+            let record: IdentityRecord =
+                serde_json::from_slice(&bytes).context("parse repository identity")?;
             validate_identity_record(root, &cache_dir, &record)?;
             if record.canonical_worktree != worktree
                 || record.filesystem_identity != filesystem_identity

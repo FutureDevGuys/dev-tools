@@ -311,9 +311,13 @@ fn public_gc_recovery_retains_authority_on_native_permission_errors() {
             "native traversal denial required: {boundary}, committed={committed}"
         );
         let output = fixture.command().arg("--apply").output().unwrap();
-        let diagnostic = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(10), "{diagnostic}");
-        assert!(output.stdout.is_empty());
+        // One blocked transaction is reported without stopping the collection.
+        assert!(!output.status.success());
+        let diagnostic = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert!(diagnostic.contains("inspect GC path"), "{diagnostic}");
         assert!(
             diagnostic.contains(probe.to_string_lossy().as_ref()),
@@ -474,24 +478,9 @@ fn active_cargo_lease_preserves_owner_and_payload() {
         .abstentions
         .iter()
         .any(|item| item.reason.contains("active routed command")));
-    assert!(gc::collect_if_idle(
-        &fixture.root,
-        &fixture.policy,
-        120,
-        &GcOverrides::default(),
-        true,
-    )
-    .unwrap()
-    .is_none());
-    let busy = gc::collect(
-        &fixture.root,
-        &fixture.policy,
-        120,
-        &GcOverrides::default(),
-        true,
-    )
-    .unwrap_err();
-    assert!(busy.to_string().contains("busy"));
+    let applied = fixture.collect(true, None);
+    assert!(applied.applied && applied.failures.is_empty());
+    assert!(applied.actions.is_empty());
     assert_eq!(
         fs::read(fixture.repo.cache_dir.join("identity.json")).unwrap(),
         owner_before

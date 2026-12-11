@@ -19,7 +19,7 @@ pub struct ArtifactRecord {
 }
 
 pub fn put(root: &RootHandle, source: &Path) -> Result<ArtifactRecord> {
-    let _lease = RootLease::shared(root, "artifacts-put")?;
+    let mut lease = RootLease::shared(root, "artifacts-put")?;
     let source = crate::util::canonicalize(source)
         .with_context(|| format!("resolve artifact {}", source.display()))?;
     if source.starts_with(&root.root) {
@@ -29,6 +29,7 @@ pub fn put(root: &RootHandle, source: &Path) -> Result<ArtifactRecord> {
         bail!("artifact source is not a file: {}", source.display());
     }
     let (digest, size) = hash_file(&source)?;
+    lease.hold([&digest])?;
     let object = object_path(root, &digest)?;
     fs::create_dir_all(
         object
@@ -69,7 +70,8 @@ pub fn put(root: &RootHandle, source: &Path) -> Result<ArtifactRecord> {
 }
 
 pub fn get(root: &RootHandle, digest: &str, destination: &Path) -> Result<ArtifactRecord> {
-    let _lease = RootLease::shared(root, "artifacts-get")?;
+    let mut lease = RootLease::shared(root, "artifacts-get")?;
+    lease.hold([&digest.to_owned()])?;
     let mut record = read_record(root, digest)?;
     let object = object_path(root, digest)?;
     verify_object(&object, &record)?;
@@ -90,12 +92,15 @@ pub fn get(root: &RootHandle, digest: &str, destination: &Path) -> Result<Artifa
 }
 
 pub fn verify(root: &RootHandle, digest: Option<&str>) -> Result<Vec<ArtifactRecord>> {
-    let _lease = RootLease::shared(root, "artifacts-verify")?;
+    let mut lease = RootLease::shared(root, "artifacts-verify")?;
     let mut records = if let Some(digest) = digest {
         vec![read_record(root, digest)?]
     } else {
         list_unlocked(root)?
     };
+    lease.hold(records.iter().map(|record| &record.digest))?;
+    // A collection may have removed some before they were held.
+    records.retain(|record| metadata_path(root, &record.digest).is_ok_and(|path| path.is_file()));
     for record in &mut records {
         verify_object(&object_path(root, &record.digest)?, record)?;
         record.last_verified_unix = now_unix();

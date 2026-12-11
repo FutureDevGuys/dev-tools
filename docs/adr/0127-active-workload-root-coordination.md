@@ -8,6 +8,8 @@ owner: dev-cache
 status: proposed
 verification: pending
 
+[ADR 0146](0146-bounded-cache-growth-with-per-entry-locks.md) lets applied collection run beside active commands and supersedes the exclusive-collection rules below.
+
 ## Context
 
 A routed outer command publishes scoped activity before delegating to its native tool. Releasing the shared root lease at that transition lets applied maintenance acquire exclusive coordination while the native workload is still running. If that workload later launches a routed compiler or linker, nested setup correctly fails its nonblocking shared acquisition. The already-admitted build then fails before its real compiler or linker starts.

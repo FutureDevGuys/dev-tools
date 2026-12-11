@@ -58,57 +58,6 @@ fn incomplete_size_scan_refuses_collection_actions_in_preview_and_apply() {
     }
 }
 
-#[cfg(unix)]
-#[test]
-fn post_cleanup_observation_failure_warns_that_cache_state_already_changed() {
-    use std::os::unix::fs::PermissionsExt;
-    let temp = tempfile::tempdir().unwrap();
-    let root = RootHandle::initialize(&temp.path().join("cache-root")).unwrap();
-    let cache = root.shared().join("go-build");
-    fs::create_dir(&cache).unwrap();
-    let payload = cache.join("payload");
-    fs::write(&payload, b"disposable payload").unwrap();
-    let program = temp.path().join("synthetic-go-cleaner");
-    fs::write(&program, "#!/bin/sh\nset -eu\n/bin/rm \"$GOCACHE/payload\"\np=\"$GOCACHE\"\ni=0\nwhile [ \"$i\" -lt 257 ]; do\n  p=\"$p/d\"\n  /bin/mkdir \"$p\"\n  i=$((i + 1))\ndone\n").unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-    let ids = resources::register_routed(
-        &root,
-        Adapter::Go,
-        &HashMap::from([("GOCACHE".to_owned(), cache.to_string_lossy().into_owned())]),
-        &NativeTool {
-            program: Some(program),
-            ..NativeTool::default()
-        },
-        &BTreeSet::new(),
-    )
-    .unwrap();
-    resources::complete(&root, &ids).unwrap();
-    let mut policy = Config::default().gc;
-    policy.min_free_bytes = 0;
-    policy.target_free_bytes = 0;
-    let error = gc::collect(
-        &root,
-        &policy,
-        120,
-        &GcOverrides {
-            stale_after_days: Some(0),
-            ..GcOverrides::default()
-        },
-        true,
-    )
-    .unwrap_err();
-    let diagnostic = format!("{error:#}");
-    assert!(diagnostic.contains("observe cache size after applied collection"));
-    assert!(diagnostic.contains("actions may already have changed cache state"));
-    assert!(diagnostic.contains("depth-limit"));
-    assert!(!payload.exists());
-    assert!(resources::get(&root, &ids[0])
-        .unwrap()
-        .unwrap()
-        .last_maintained_unix
-        .is_some());
-}
-
 #[test]
 fn explicit_preview_progress_preserves_one_json_document_and_fixture_inventory() {
     fn snapshot(

@@ -94,17 +94,12 @@ pub struct CatalogIssue {
     pub reason: String,
 }
 
-pub fn register_routed(
+/// The managed resources a set of routed values names, by identifier.
+fn routed_resources<'a>(
     root: &RootHandle,
-    adapter: Adapter,
-    values: &HashMap<String, String>,
-    native: &NativeTool,
-    hazards: &BTreeSet<String>,
-) -> Result<Vec<String>> {
-    let directory = catalog_dir(root);
-    fs::create_dir_all(&directory)?;
-    let now = now_unix();
-    let mut registered = BTreeSet::new();
+    values: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> Result<BTreeMap<String, (ResourceKind, PathBuf)>> {
+    let mut resources = BTreeMap::new();
     for (variable, value) in values {
         let Some(kind) = resource_kind(variable) else {
             continue;
@@ -121,10 +116,30 @@ pub fn register_routed(
             continue;
         }
         let relative = checked_relative(root, &absolute)?;
-        let resource_id = resource_id(kind, &relative);
-        if !registered.insert(resource_id.clone()) {
-            continue;
-        }
+        resources.insert(resource_id(kind, &relative), (kind, relative));
+    }
+    Ok(resources)
+}
+
+/// Identifiers [`register_routed`] would register for the same values, so a
+/// command can hold them against collection before it creates anything.
+pub fn routed_ids(root: &RootHandle, values: &HashMap<String, String>) -> Result<Vec<String>> {
+    Ok(routed_resources(root, values)?.into_keys().collect())
+}
+
+pub fn register_routed(
+    root: &RootHandle,
+    adapter: Adapter,
+    values: &HashMap<String, String>,
+    native: &NativeTool,
+    hazards: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    let directory = catalog_dir(root);
+    fs::create_dir_all(&directory)?;
+    let now = now_unix();
+    let mut registered = Vec::new();
+    for (resource_id, (kind, relative)) in routed_resources(root, values)? {
+        let absolute = root.platform_root.join(&relative);
         let record_path = catalog_path(root, &resource_id);
         let mut record = if record_path.is_file() {
             let record: ResourceRecord = serde_json::from_slice(&fs::read(&record_path)?)
@@ -179,8 +194,9 @@ pub fn register_routed(
             record.native_environment = native.environment.clone();
         }
         write_json_atomic(&record_path, &record)?;
+        registered.push(resource_id);
     }
-    Ok(registered.into_iter().collect())
+    Ok(registered)
 }
 
 pub fn register_migrated(
@@ -240,14 +256,6 @@ pub fn complete(root: &RootHandle, resource_ids: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub fn mark_maintained(root: &RootHandle, resource_id: &str) -> Result<()> {
-    let path = catalog_path(root, resource_id);
-    let mut record: ResourceRecord = serde_json::from_slice(&fs::read(&path)?)?;
-    validate_record(root, &record)?;
-    record.last_maintained_unix = Some(now_unix());
-    write_json_atomic(&path, &record)
-}
-
 pub fn get(root: &RootHandle, resource_id: &str) -> Result<Option<ResourceRecord>> {
     let path = catalog_path(root, resource_id);
     if !path.is_file() {
@@ -267,26 +275,6 @@ pub fn remove_record(root: &RootHandle, resource_id: &str) -> Result<()> {
         fs::remove_file(path)?;
     }
     Ok(())
-}
-
-pub fn resource_ids_under(root: &RootHandle, parent: &Path) -> Result<Vec<String>> {
-    let (records, issues) = scan(root)?;
-    if let Some(issue) = issues.first() {
-        bail!(
-            "cannot reconcile resources below {} while catalog entry {} is invalid: {}",
-            parent.display(),
-            issue.path.display(),
-            issue.reason
-        );
-    }
-    records
-        .into_iter()
-        .filter_map(|record| match absolute_path(root, &record) {
-            Ok(path) if path.starts_with(parent) => Some(Ok(record.resource_id)),
-            Ok(_) => None,
-            Err(error) => Some(Err(error)),
-        })
-        .collect()
 }
 
 pub fn rebase_under(root: &RootHandle, source: &Path, destination: &Path) -> Result<()> {
