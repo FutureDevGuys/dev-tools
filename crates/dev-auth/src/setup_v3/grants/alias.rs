@@ -181,6 +181,16 @@ pub(super) fn require_known(current: &Link, before: &Link, desired: &Link) -> Re
     Ok(())
 }
 
+/// Restoration, repair and uninstall may also start from absence, for
+/// example after root removed the link by hand: absence is safe, and
+/// publishing recreates the state that each of them leaves.
+pub(super) fn require_known_or_absent(current: &Link, before: &Link, desired: &Link) -> Result<()> {
+    if *current == Link::Absent {
+        return Ok(());
+    }
+    require_known(current, before, desired)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,6 +248,26 @@ mod tests {
         assert!(fixture.alias.publish(&before, &installed).unwrap());
         require_known(&fixture.alias.observe().unwrap(), &before, &installed).unwrap();
         assert!(fixture.alias.publish(&installed, &before).unwrap());
+        assert_eq!(fs::read_link(&fixture.alias.path).unwrap(), previous);
+    }
+
+    #[test]
+    fn restoration_recreates_a_previous_stand_in_removed_by_hand() {
+        let fixture = fixture();
+        let previous = PathBuf::from("/usr/local/lib/dev-auth/versions/0.5.8/dev-auth");
+        std::os::unix::fs::symlink(&previous, &fixture.alias.path).unwrap();
+        let before = Link::To(previous.clone());
+        let installed = Link::To(fixture.release.clone());
+        assert!(fixture.alias.publish(&before, &installed).unwrap());
+        fs::remove_file(&fixture.alias.path).unwrap();
+        let current = fixture.alias.observe().unwrap();
+        assert_eq!(current, Link::Absent);
+        assert!(
+            require_known(&current, &before, &installed).is_err(),
+            "an upgrade's own apply still starts only from its pair"
+        );
+        require_known_or_absent(&current, &before, &installed).unwrap();
+        assert!(fixture.alias.publish(&current, &before).unwrap());
         assert_eq!(fs::read_link(&fixture.alias.path).unwrap(), previous);
     }
 

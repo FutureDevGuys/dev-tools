@@ -71,9 +71,7 @@ impl ComponentMaintenance {
             return Ok(None);
         };
         let current = launcher.observe()?;
-        if current != Link::Absent {
-            alias::require_known(&current, before, desired)?;
-        }
+        alias::require_known_or_absent(&current, before, desired)?;
         Ok(Some(current))
     }
 

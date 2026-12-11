@@ -1126,7 +1126,7 @@ pub(super) fn restore(generation: &RetainedSetupGeneration) -> Result<bool> {
     let launcher = Alias::system();
     let before_launcher = alias::before(generation)?;
     let current_launcher = launcher.observe()?;
-    alias::require_known(
+    alias::require_known_or_absent(
         &current_launcher,
         &before_launcher,
         &alias::desired(&generation.plan),
