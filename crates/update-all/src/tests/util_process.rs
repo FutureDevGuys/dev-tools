@@ -82,8 +82,7 @@ fn cancellation_drain_keeps_exited_status_and_releases_descendant_pipes() {
         guard.mark_reason(CaptureGuardReason::CaptureLimitExceeded);
         let started = std::time::Instant::now();
         wait_for_pipe_readers(
-            &mut child,
-            true,
+            || terminate_child(&mut child, true),
             [&reader, &None],
             None,
             (!guard_cleanup).then_some(&cancellation),

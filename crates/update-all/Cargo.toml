@@ -32,6 +32,9 @@ ctrlc = "3"
 unicode-width = "0.2"
 uuid = { version = "1", default-features = false, features = ["serde", "v4"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
 [dev-dependencies]
 assert_cmd = "2"
 base64.workspace = true
