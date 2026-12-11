@@ -38,6 +38,11 @@ pub(crate) struct CollectorLock {
     _file: HeldLock,
 }
 
+/// Coalesces optional post-command work. Grants no collection or entry rights.
+pub(crate) struct PostCommandLock {
+    _file: HeldLock,
+}
+
 /// Unlocks when dropped. Closing the file is not enough: a child process being
 /// started can briefly share it, and the lock would outlive this holder.
 struct HeldLock(File);
@@ -321,13 +326,29 @@ impl EntryClaim {
 
 impl CollectorLock {
     pub(crate) fn try_new(root: &RootHandle) -> Result<Option<Self>> {
-        let file = open_coordination(&root.control().join("gc.lock"), true)?;
-        match file.try_lock_exclusive() {
-            Ok(()) => Ok(Some(Self {
-                _file: HeldLock(file),
-            })),
-            Err(error) if lock_is_contended(&error) => Ok(None),
-            Err(error) => Err(error).context("acquire collection coordination"),
+        Ok(
+            try_coordination_lock(&root.control().join("gc.lock"))?
+                .map(|file| Self { _file: file }),
+        )
+    }
+}
+
+impl PostCommandLock {
+    pub(crate) fn try_new(root: &RootHandle) -> Result<Option<Self>> {
+        Ok(
+            try_coordination_lock(&root.control().join("post-command.lock"))?
+                .map(|file| Self { _file: file }),
+        )
+    }
+}
+
+fn try_coordination_lock(path: &Path) -> Result<Option<HeldLock>> {
+    let file = open_coordination(path, true)?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(Some(HeldLock(file))),
+        Err(error) if lock_is_contended(&error) => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("acquire coordination at {}", path.display()))
         }
     }
 }

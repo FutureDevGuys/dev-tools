@@ -11,6 +11,8 @@ SyncConfigs also maintains product-local records, including [durable overlay pub
 
 | ADR | Decision | Status | Verification |
 | --- | --- | --- | --- |
+| [0150](0150-dev-cache-overlapping-maintenance.md) | Dev Cache coalesces optional post-command work without gating low-space recovery | proposed | Linux overlap and routing checks passed; installed release pending |
+| [0149](0149-dev-cache-shell-discovery.md) | Dev Cache passes native UVX completion variants and UV installation-path queries directly to the tool | proposed | Linux source and native CLI checks passed; installed release pending |
 | [0148](0148-windows-release-candidates.md) | Windows MSVC candidates for Update All and SyncConfigs in the signed multi-target release set | proposed | native acceptance pending |
 | [0147](0147-sudo-rs-routing-through-classic-sudo-inside-grants.md) | Dev Auth installs a `sudo-rs` stand-in with the grant component that hands a call inside a grant to classic sudo, so the grant's approval, audit and deadline apply, and runs the real sudo-rs otherwise | proposed | hermetic source tests passed; native acceptance pending |
 | [0146](0146-bounded-cache-growth-with-per-entry-locks.md) | Dev Cache always limits its size, collects idle entries while other commands run by locking each entry instead of the root, and recovers a full volume; supersedes the collection exclusion of 0127, 0100 and 0103 | proposed | hermetic source tests and a full-volume Linux run passed; installed-release acceptance pending |

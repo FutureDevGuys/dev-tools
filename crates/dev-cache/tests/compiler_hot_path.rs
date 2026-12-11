@@ -328,3 +328,67 @@ fn compiler_probe_scaling_measurement() {
         );
     }
 }
+
+#[test]
+fn concurrent_commands_skip_optional_work_without_skipping_routing_or_recovery() {
+    let fixture = Fixture::new();
+    let alias = fixture.intercepts.join("npm");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_dev-cache"), &alias).unwrap();
+    let real = fixture.upstream.join("npm");
+    fs::write(
+        &real,
+        "#!/bin/sh\n[ -n \"$npm_config_cache\" ] || exit 99\nprintf 'native npm\\n'\nexit 17\n",
+    )
+    .unwrap();
+    fs::set_permissions(real, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = || {
+        Command::new(&alias)
+            .env_clear()
+            .env("PATH", &fixture.path)
+            .env("DEV_CACHE_CONFIG", &fixture.config)
+            .current_dir(&fixture.project)
+            .arg("install")
+            .timeout(Duration::from_secs(5))
+            .assert()
+            .code(17)
+            .stdout("native npm\n");
+    };
+    let control = fixture.root.control();
+    let sizing = control.join("last-size-check.json");
+    let routine = control.join("last-automatic-gc.json");
+    let guard = fs::File::create(control.join("post-command.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&guard).unwrap();
+    run();
+    assert!(!sizing.exists(), "another command is already measuring");
+    assert!(!routine.exists(), "do not race its routine collection");
+    let records = resources::list(&fixture.root).unwrap();
+    assert!(!records.is_empty());
+    assert!(records.iter().all(|r| r.last_completed_unix.is_some()));
+    assert_eq!(fs::read_dir(control.join("leases")).unwrap().count(), 0);
+
+    // A lost observer leaves unfinished work eligible on the next command.
+    drop(guard);
+    run();
+    assert!(sizing.is_file());
+    assert!(routine.is_file());
+    let stale = br#"{"checked_unix":0,"took_ms":0}"#;
+    fs::write(&sizing, stale).unwrap();
+    let guard = fs::File::open(control.join("post-command.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&guard).unwrap();
+    run();
+    assert_eq!(fs::read(&sizing).unwrap(), stale);
+    drop(guard);
+    run();
+    assert_ne!(fs::read(&sizing).unwrap(), stale);
+
+    // Force the low-space policy without filling the test machine's disk.
+    let guard = fs::File::open(control.join("post-command.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&guard).unwrap();
+    let mut config = Config::parse(&fs::read_to_string(&fixture.config).unwrap()).unwrap();
+    config.gc.min_free_bytes = Some(i64::MAX as u64);
+    config.gc.target_free_bytes = config.gc.min_free_bytes;
+    config.write_atomic(&fixture.config).unwrap();
+    run();
+    let marker: serde_json::Value = serde_json::from_slice(&fs::read(&routine).unwrap()).unwrap();
+    assert_eq!(marker["pressure"], true);
+}

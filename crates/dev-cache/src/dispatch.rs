@@ -10,16 +10,14 @@ pub enum Dispatch {
 
 pub fn classify_invocation(command: &str, args: &[OsString]) -> Dispatch {
     let spec = entrypoint::spec_for(command);
-    // Static completion generation needs no cache routing or maintenance. Match
-    // only the native root command, never a tool/script argument with that name.
-    let completion = match spec.map(|spec| spec.command) {
-        Some("uv") => uv_root_request(args, UvRootRequest::Completion),
-        Some("uvx") => args
-            .first()
-            .is_some_and(|arg| arg == "--generate-shell-completion"),
+    // Static completions and installation directories don't use managed cache
+    // paths. Match native root requests only, never a tool/script argument.
+    let shell_request = match spec.map(|spec| spec.command) {
+        Some("uv") => uv_root_request(args, UvRootRequest::UvShell),
+        Some("uvx") => uv_root_request(args, UvRootRequest::UvxCompletion),
         _ => false,
     };
-    if completion {
+    if shell_request {
         return Dispatch::Delegate;
     }
     let adapter = match spec.map(|spec| spec.mode) {
@@ -38,20 +36,28 @@ pub(crate) fn uv_root_version_request(args: &[OsString]) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UvRootRequest {
-    Completion,
+    UvShell,
+    UvxCompletion,
     Version,
 }
 
 fn uv_root_request(args: &[OsString], request: UvRootRequest) -> bool {
-    let completion = request == UvRootRequest::Completion;
+    let shell_request = request != UvRootRequest::Version;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let arg = arg.as_encoded_bytes();
-        if completion && arg == b"generate-shell-completion" {
-            return true;
-        }
-        if !completion && matches!(arg, b"--version" | b"-V") {
-            return args.next().is_none();
+        match (request, arg) {
+            (UvRootRequest::UvShell, b"generate-shell-completion") => return true,
+            (UvRootRequest::UvShell, b"tool" | b"python") => {
+                // Unlike `uv cache dir`, these paths do not depend on routing.
+                return match args.as_slice() {
+                    [sub] => sub == "dir",
+                    [sub, flag] => sub == "dir" && flag == "--bin",
+                    _ => false,
+                };
+            }
+            (UvRootRequest::Version, b"--version" | b"-V") => return args.next().is_none(),
+            _ => {}
         }
         // Only skip known root options. Never search a workload's arguments or
         // mistake a value (including a non-Unicode path) for the root command.
@@ -60,6 +66,9 @@ fn uv_root_request(args: &[OsString], request: UvRootRequest) -> bool {
             .position(|byte| *byte == b'=')
             .map_or((arg, false), |index| (&arg[..index], true));
         match option {
+            b"--generate-shell-completion" if request == UvRootRequest::UvxCompletion => {
+                return true;
+            }
             b"--cache-dir"
             | b"--color"
             | b"--allow-insecure-host"
@@ -70,7 +79,7 @@ fn uv_root_request(args: &[OsString], request: UvRootRequest) -> bool {
                     let Some(value) = args.next() else {
                         return false;
                     };
-                    if !completion && value.as_encoded_bytes().starts_with(b"-") {
+                    if !shell_request && value.as_encoded_bytes().starts_with(b"-") {
                         return false;
                     }
                 }
@@ -87,12 +96,12 @@ fn uv_root_request(args: &[OsString], request: UvRootRequest) -> bool {
             | b"--no-progress"
             | b"--no-config"
                 if !attached_value => {}
-            b"--help" | b"--version" if completion && !attached_value => {}
+            b"--help" | b"--version" if shell_request && !attached_value => {}
             _ if arg.starts_with(b"-")
                 && arg.len() > 1
                 && arg[1..].iter().all(|byte| {
                     matches!(byte, b'n' | b'q' | b'v')
-                        || (completion && matches!(byte, b'h' | b'V'))
+                        || (shell_request && matches!(byte, b'h' | b'V'))
                 }) => {}
             _ => return false,
         }
