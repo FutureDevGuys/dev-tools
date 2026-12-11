@@ -42,6 +42,21 @@ the full upgrade. A rebuild alone does not establish compatibility when the pack
 recipe still requires an older version; a combined-upgrade flag is not an atomic
 compatibility repair.
 
+## Automate an explicit completion sync
+
+The task-run exit codes above do not describe the result of
+`update-all completions sync`. That command can exit 0 even when requested
+completion work failed or was deferred. Its `completion_outcome=` progress
+line is not proof that all the requested work finished.
+
+When calling sync directly from a script, check both the process exit code and
+the final `UPDATE_ALL_RESULT` JSON record. Exit 0 with `updated` or `no_op`
+reports completed work; `no_op` means no changes were reported, not that every
+available completion is up to date. A `failed` or `deferred` result is not
+success. A nonzero exit or missing result record is not success either.
+A custom Update All task that calls sync can set `result_protocol = 1` in
+its task definition to require and interpret the record.
+
 ## Restart after updates
 
 Run `update-all --restart-after` (alias `--reboot`) to request a non-forced restart after all selected tasks settle and their run logs are durably finalized. Save your work first. Failed, deferred, skipped, and warning-bearing task results still permit restart. The completed dashboard shows a countdown and closes after three minutes without input. Keyboard, paste, and mouse input in that dashboard reset the countdown; resize events and new log output do not. Use `q` to close early and proceed with restart, or `Ctrl+C` to cancel restart. Set `[ui].restart_idle_secs` to a positive number of seconds, or override it for one run with `--restart-idle-secs SECONDS`. The timer starts after task completion and applies only to dashboard runs selected with `--restart-after`; plain output does not wait for input. The task-run exit code and saved results still report update failures or deferrals after an accepted restart request. Explicit cancellation, an empty task selection, startup failure, or evidence-write failure prevents restart. Help/version and maintenance subcommands never restart the host. Restart is off by default and has no persistent activation setting.
