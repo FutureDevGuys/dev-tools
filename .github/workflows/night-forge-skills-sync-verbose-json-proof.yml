@@ -1,0 +1,97 @@
+# Verification branch only; this file is not part of the product change.
+name: Skills Sync verbose JSON verification
+
+on:
+  push:
+    branches:
+      - night-forge/proof-skills-sync-verbose-json
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: github.repository == 'FutureDevGuys/dev-tools' && github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      RUSTUP_DIST_SERVER: https://static.rust-lang.org
+      BASE: 2b3ca1c0b04b5f2133faea72239fcbdb23cf26f8
+      PRODUCT: 6ef6fc28cf0c86c85b8064660859843372878c76
+    steps:
+      - name: Check out exact proof sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 4
+          persist-credentials: false
+
+      - name: Verify parent, scope and pinned Rust
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$PRODUCT"
+          test "$(git rev-parse "$PRODUCT^")" = "$BASE"
+          expected=$(printf '%s\n' .github/fixtures/night-forge-skills-sync-verbose-proof.py .github/workflows/night-forge-skills-sync-verbose-json-proof.yml)
+          test "$(git diff --name-only "$PRODUCT" HEAD)" = "$expected"
+          git diff --exit-code "$PRODUCT" HEAD -- crates/skills-sync Cargo.lock
+          pin=1.100.1
+          matches() {
+            local r c
+            r=$(rustup run "$1" rustc --version) || return 1
+            c=$(rustup run "$1" cargo --version) || return 1
+            [[ "$r" == "rustc $pin "* && "$c" == "cargo $pin "* ]]
+          }
+          if matches stable 2>/dev/null; then selected=stable; else
+            selected="$pin"
+            matches "$selected" 2>/dev/null || rustup toolchain install "$selected" --profile minimal --no-self-update
+          fi
+          matches "$selected"
+          rustup run "$selected" rustc --version
+          rustup run "$selected" cargo --version
+          rustup component add rustfmt --toolchain "$selected"
+          printf 'RUSTUP_TOOLCHAIN=%s\nCARGO_TARGET_DIR=%s/skills-sync-target\n' "$selected" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Check exact candidate formatting
+        run: |
+          set -euo pipefail
+          git diff --check "$BASE" HEAD
+          cargo fmt -p skills-sync -- --check
+
+      - name: Reproduce the defect on the current parent
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+          source=crates/skills-sync/src/lib.rs
+          restore_candidate() { git restore --source="$GITHUB_SHA" --worktree -- "$source"; }
+          trap restore_candidate EXIT
+          git show "$BASE:$source" > "$source"
+          status=0
+          cargo test --locked --offline -p skills-sync --test native_sync sync_verbose_json_keeps_provider_progress_off_stdout -- --test-threads=1 --nocapture \
+            > "$RUNNER_TEMP/verbose-json-baseline.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/verbose-json-baseline.txt"
+          test "$status" -ne 0
+          grep -F "thread 'sync_verbose_json_keeps_provider_progress_off_stdout'" "$RUNNER_TEMP/verbose-json-baseline.txt"
+          grep -F 'verbose JSON stdout must contain exactly one JSON document' "$RUNNER_TEMP/verbose-json-baseline.txt"
+          grep -E 'test result: FAILED\. .* [1-9][0-9]* failed' "$RUNNER_TEMP/verbose-json-baseline.txt"
+
+      - name: Verify exact candidate and complete Skills Sync tests
+        run: |
+          set -euo pipefail
+          git diff --exit-code
+          git diff --check "$BASE" HEAD
+          cargo test --locked --offline -p skills-sync --test native_sync sync_verbose_json_keeps_provider_progress_off_stdout -- --test-threads=1 --nocapture | tee "$RUNNER_TEMP/verbose-json-candidate.txt"
+          grep -F 'test sync_verbose_json_keeps_provider_progress_off_stdout ... ok' "$RUNNER_TEMP/verbose-json-candidate.txt"
+          cargo test --locked --offline -p skills-sync -- --test-threads=2
+
+
+      - name: Check all three provider routes and output controls
+        run: |
+          set -euo pipefail
+          python3 -I .github/fixtures/night-forge-skills-sync-verbose-proof.py "$CARGO_TARGET_DIR/debug/skills-sync"
