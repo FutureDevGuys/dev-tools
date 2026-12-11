@@ -9910,8 +9910,8 @@ fn runtime_config_home(host_os: HostOs) -> Option<PathBuf> {
             .map(PathBuf::from)
     } else {
         std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
             .or_else(|| runtime_user_home(host_os).map(|home| home.join(".config")))
     }
 }

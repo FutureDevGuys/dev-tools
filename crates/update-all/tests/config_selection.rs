@@ -341,6 +341,74 @@ fn zero_argument_empty_or_unset_environment_preserves_xdg_and_home_discovery() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn custom_task_config_home_token_ignores_relative_xdg_config_home() {
+    for case in ["unset", "empty", "absolute", "relative"] {
+        let fixture = Fixture::new(case);
+        let home = fixture.root.join("home");
+        let config = fixture.root.join("fixture.toml");
+        fs::write(
+            &config,
+            r#"[ui]
+mode = "plain"
+
+[updaters]
+run_all_detected = false
+
+[updaters.tasks."local/runtime-tokens"]
+command = "fixture-marker"
+args = ["runtime-tokens", "{config_home}/fixture.toml", "{home}/fixture-home", "{user_libexec}/fixture-helper"]
+shell = false
+"#,
+        )
+        .unwrap();
+        let mut command = fixture.command(None);
+        command
+            .arg("--config")
+            .arg(&config)
+            .args(["--only", "local/runtime-tokens"]);
+        let expected_root = if case == "absolute" {
+            let absolute = fixture.root.join("alternate config");
+            fs::create_dir(&absolute).unwrap();
+            command.env("XDG_CONFIG_HOME", &absolute);
+            absolute
+        } else {
+            match case {
+                "unset" => command.env_remove("XDG_CONFIG_HOME"),
+                "empty" => command.env("XDG_CONFIG_HOME", ""),
+                "relative" => command.env("XDG_CONFIG_HOME", "relative"),
+                _ => unreachable!(),
+            };
+            home.join(".config")
+        };
+        let output = fixture.capture(command);
+        fixture.assert_completed(&output, "runtime-tokens", "plain");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let read_token = |prefix: &str| stdout.lines().find_map(|line| line.strip_prefix(prefix));
+        let diagnostic = if case == "relative" {
+            "relative XDG_CONFIG_HOME must use the home config directory"
+        } else {
+            "config_home token control must keep its existing behavior"
+        };
+        assert_eq!(
+            read_token("runtime-config="),
+            expected_root.join("fixture.toml").to_str(),
+            "{diagnostic} ({case}): {stdout}"
+        );
+        assert_eq!(
+            read_token("runtime-home="),
+            home.join("fixture-home").to_str(),
+            "{case}: home token changed"
+        );
+        assert_eq!(
+            read_token("runtime-libexec="),
+            home.join(".local/libexec/fixture-helper").to_str(),
+            "{case}: user_libexec token changed"
+        );
+    }
+}
+
 #[test]
 fn zero_argument_default_dashboard_keeps_non_tty_detach_and_truthful_completion() {
     let fixture = Fixture::new("default-dashboard");
