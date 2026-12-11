@@ -117,8 +117,7 @@ then flushes the directory. `MoveFileExW` and file removal retry a bounded
 number of times on access-denied or sharing-violation and return the last
 error. Each retry rechecks the expected bytes while excluding other writers. Windows requires closing the destination handle before the rename, so the final path operation still has a race with another writer. Replacement does not preserve file attributes or alternate data
 streams. Replacement is atomic on NTFS and ReFS only; FAT and exFAT volumes are
-not atomic and are not refused. A new file inherits its parent's ACL, which is
-not audited, and the journal's mode/group fields carry fixed values.
+not atomic and are not refused. New overlay targets inherit the parent ACL. Journals and receipt reservations are created with a protected DACL granting only the current user full access. The owner and DACL must still match before those documents can be read or retired. Broad legacy journals require manual recovery. The journal's mode and group fields carry fixed values.
 Other runtimes retain read-only planning and reject a required write. The protocol excludes updated
 cooperating writers using these locks; it does not fence an older released
 writer, external editor or hostile same-owner process. Operators must quiesce
