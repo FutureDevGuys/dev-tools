@@ -1,0 +1,77 @@
+# Verification branch only. This workflow is not part of the product patch.
+name: Dev Tools rustfmt gate proof
+on:
+  push:
+    branches:
+      - night-forge/proof-dev-tools-rustfmt-restore
+permissions:
+  contents: read
+jobs:
+  scaffold:
+    if: github.repository == 'FutureDevGuys/dev-tools' && github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      RUSTUP_DIST_SERVER: https://static.rust-lang.org
+      BASE: 2ef166a4d2f8f1037b5dae51a9d075a7a2ad6d94
+      PRODUCT: 844f9dc4b09baed391b883f561d0789e2f89ca8b
+      PRODUCT_TREE: 03fd42d72fc1c4d847ec674b967d351469922cd9
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify exact source and toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$PRODUCT"
+          test "$(git rev-parse "$PRODUCT^")" = "$BASE"
+          test "$(git rev-parse "$PRODUCT^{tree}")" = "$PRODUCT_TREE"
+          test "$(git diff --name-only "$PRODUCT" HEAD)" = '.github/workflows/night-forge-proof-dev-tools-rustfmt-restore.yml'
+          pin=1.100.1
+          matches() {
+            local r c
+            r=$(rustup run "$1" rustc --version) || return 1
+            c=$(rustup run "$1" cargo --version) || return 1
+            [[ "$r" == "rustc $pin "* && "$c" == "cargo $pin "* ]]
+          }
+          if matches stable 2>/dev/null; then
+            selected=stable
+          else
+            selected="$pin"
+            matches "$selected" 2>/dev/null || rustup toolchain install "$selected" --profile minimal --no-self-update
+          fi
+          matches "$selected"
+          rustup run "$selected" rustc --version
+          rustup run "$selected" cargo --version
+          rustup component add --toolchain "$selected" rustfmt
+          printf 'RUSTUP_TOOLCHAIN=%s\nCARGO_TARGET_DIR=%s/dev-tools-proof-target\n' "$selected" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Reproduce the exact workspace formatting failure on main
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=(crates/skills-sync/tests/native_sync.rs crates/sync-configs/tests/cli_contracts.rs)
+          trap 'git restore --source="$PRODUCT" --worktree -- "${files[@]}"' EXIT
+          for f in "${files[@]}"; do git show "$BASE:$f" > "$f"; done
+          baseline_status=0
+          cargo fmt --all -- --check > "$RUNNER_TEMP/formatter-red" 2>&1 || baseline_status=$?
+          cat "$RUNNER_TEMP/formatter-red"
+          test "$baseline_status" = 1
+          test "$(grep -Fc 'Diff in ' "$RUNNER_TEMP/formatter-red")" = 3
+          test "$(grep -Fc 'crates/skills-sync/tests/native_sync.rs:' "$RUNNER_TEMP/formatter-red")" = 1
+          test "$(grep -Fc 'crates/sync-configs/tests/cli_contracts.rs:' "$RUNNER_TEMP/formatter-red")" = 2
+      - name: Verify exact candidate workspace formatting and named package tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code "$PRODUCT" -- crates
+          git diff --check "$BASE" "$PRODUCT"
+          cargo fmt --all -- --check
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+          cargo test --locked --offline -p sync-configs -p skills-sync -- --test-threads=2
