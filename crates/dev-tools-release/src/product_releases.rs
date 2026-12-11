@@ -13,8 +13,9 @@ use std::time::Duration;
 const LIST_URL: &str = "https://api.github.com/repos/FutureDevGuys/dev-tools/releases?per_page=100";
 const PAGE_LIMIT: u64 = 4 * 1024 * 1024;
 const PAGE_COUNT_LIMIT: u32 = 100;
-/// GitHub's own page size when a URL does not choose one.
+/// GitHub's page size when a URL does not choose one, and the most it returns.
 const DEFAULT_PAGE_SIZE: usize = 30;
+const LARGEST_PAGE_SIZE: usize = 100;
 
 /// Base of every published asset's canonical download URL.
 pub const PRODUCT_DOWNLOAD_BASE: &str =
@@ -67,7 +68,8 @@ pub fn latest_product_release(
 }
 
 /// Join every page into one list. The first request uses `list_url` unchanged,
-/// and its `per_page` decides which page is the last.
+/// and its `per_page` decides which page is the last. A plain file answers every
+/// page with the same releases, so a repeated page also ends the list.
 fn read_release_list(
     list_url: &str,
     mut fetch_page: impl FnMut(&str, u64) -> Result<Vec<u8>>,
@@ -84,15 +86,21 @@ fn read_release_list(
         let mut entries: Vec<serde_json::Value> =
             serde_json::from_slice(&bytes).context("parse stable release index")?;
         let count = entries.len();
-        releases.append(&mut entries);
+        let repeated = entries
+            .first()
+            .is_some_and(|first| releases.first() == Some(first));
+        if !repeated {
+            releases.append(&mut entries);
+        }
 
         let mut next = url::Url::parse(list_url).context("parse release index URL")?;
         let page_size = next
             .query_pairs()
             .find(|(name, _)| name == "per_page")
             .and_then(|(_, value)| value.parse().ok())
-            .unwrap_or(DEFAULT_PAGE_SIZE);
-        if count < page_size || count == 0 {
+            .unwrap_or(DEFAULT_PAGE_SIZE)
+            .clamp(1, LARGEST_PAGE_SIZE);
+        if repeated || count < page_size {
             return serde_json::to_vec(&releases).context("encode stable release index");
         }
         next.query_pairs_mut()

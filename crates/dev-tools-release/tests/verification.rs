@@ -799,12 +799,54 @@ fn the_published_list_is_used_and_a_release_listed_without_assets_stays_the_newe
 }
 
 #[test]
+fn a_plain_file_can_replace_the_release_list() {
+    // A file server ignores the page number and returns the same list again.
+    let tags = (0..40)
+        .map(|patch| format!("product/v1.0.{patch}"))
+        .collect::<Vec<_>>();
+    let tags = tags.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut requests = 0;
+    let selected = latest_product_release(
+        "product",
+        Some("https://mirror.example/releases.json"),
+        |_, _| {
+            requests += 1;
+            Ok(release_page(&tags, ""))
+        },
+    )
+    .unwrap();
+    assert_eq!(selected.version.to_string(), "1.0.39");
+    assert_eq!(requests, 2);
+}
+
+#[test]
+fn a_page_size_above_the_providers_maximum_still_reads_every_page() {
+    let other = (0..100)
+        .map(|patch| format!("other/v1.0.{patch}"))
+        .collect::<Vec<_>>();
+    let other = other.iter().map(String::as_str).collect::<Vec<_>>();
+    let first = "https://api.github.com/repos/example/tools/releases?per_page=200";
+    let selected = latest_product_release("product", Some(first), |url, _| {
+        Ok(if url == first {
+            release_page(&other, "")
+        } else {
+            release_page(&["product/v1.2.3"], "")
+        })
+    })
+    .unwrap();
+    assert_eq!(selected.version.to_string(), "1.2.3");
+}
+
+#[test]
 fn a_release_list_that_never_ends_is_refused() {
-    let page = release_page(&["product/v1.2.3"], "");
+    let mut page = 0;
     assert!(latest_product_release(
         "product",
         Some("https://api.github.com/repos/example/tools/releases?per_page=1"),
-        |_, _| Ok(page.clone()),
+        |_, _| {
+            page += 1;
+            Ok(release_page(&[format!("product/v1.0.{page}").as_str()], ""))
+        },
     )
     .is_err());
 }
