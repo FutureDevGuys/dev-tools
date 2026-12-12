@@ -202,28 +202,35 @@ fn audit_entrypoint(
     path_state: &str,
 ) -> EntrypointAudit {
     let intercept = intercept_dir.join(command_name(command));
-    let intercept_digest = intercept
+    let intercept_hash = intercept
         .is_file()
-        .then(|| hash_file(&intercept).ok().map(|value| value.0))
+        .then(|| hash_file(&intercept).ok())
         .flatten();
-    let owned = intercept_digest
-        .as_deref()
-        .is_some_and(|digest| owned_target_with_digest(&intercept, || Ok(digest)).unwrap_or(false));
-    let effective_executable = first_executable(path_entries, command);
+    let owned = intercept_hash.as_ref().is_some_and(|(digest, _)| {
+        owned_target_with_digest(&intercept, || Ok(digest)).unwrap_or(false)
+    });
+    let candidates = executable_candidates(path_entries, command);
+    let effective_executable = candidates.first().cloned();
     let effective_is_intercept = effective_executable
         .as_ref()
         .is_some_and(|candidate| same_path_location(candidate, &intercept));
     let mut stale_intercepts = Vec::new();
     let mut real_executable = None;
-    for candidate in executable_candidates(path_entries, command) {
+    for candidate in candidates {
         if same_path_location(&candidate, &intercept) {
             continue;
         }
         let looks_like_intercept = ownership_path(&candidate).is_file()
-            || intercept_digest.as_ref().is_some_and(|digest| {
-                hash_file(&candidate)
-                    .ok()
-                    .is_some_and(|value| &value.0 == digest)
+            || intercept_hash.as_ref().is_some_and(|(digest, size)| {
+                // Length can rule out a copy, never prove one. Keep the
+                // original digest check if metadata is unavailable.
+                if candidate
+                    .metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.len() != *size)
+                {
+                    return false;
+                }
+                hash_file(&candidate).is_ok_and(|(hash, _)| &hash == digest)
             });
         if looks_like_intercept {
             stale_intercepts.push(candidate);
@@ -307,7 +314,7 @@ fn audit_entrypoint(
         installed,
         intercept,
         owned,
-        intercept_digest,
+        intercept_digest: intercept_hash.map(|(digest, _)| digest),
         effective_executable,
         effective_is_intercept,
         real_executable,
@@ -331,13 +338,11 @@ fn discovered_versioned_commands(intercept_dir: &Path, path: Option<&OsStr>) -> 
             continue;
         };
         for entry in entries.flatten() {
-            if !executable_file(&entry.path()) {
-                continue;
-            }
             let name = entry.file_name().to_string_lossy().to_lowercase();
             let stem = name.strip_suffix(".exe").unwrap_or(&name);
-            if entrypoint::is_versioned_command(stem, "pip")
-                || entrypoint::is_versioned_command(stem, "python")
+            if (entrypoint::is_versioned_command(stem, "pip")
+                || entrypoint::is_versioned_command(stem, "python"))
+                && executable_file(&entry.path())
             {
                 commands.push(stem.to_owned());
             }
