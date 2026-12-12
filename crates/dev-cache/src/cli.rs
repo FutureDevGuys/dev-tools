@@ -2798,32 +2798,48 @@ fn maybe_automatic_gc(root: &RootHandle, config: &Config, before_command: bool) 
     if before_command {
         return;
     }
-    let routine_due = recorded("last_success_unix")
-        .is_none_or(|last| since(last) >= config.maintenance.interval_hours * 3_600);
-    let outgrown = size_check_outgrown(root, config);
+    let routine_due = |record: Option<&serde_json::Value>| {
+        record
+            .and_then(|value| value["last_success_unix"].as_u64())
+            .is_none_or(|last| {
+                since(last) >= config.maintenance.interval_hours.saturating_mul(3_600)
+            })
+    };
+    let marker = root.control().join("last-size-check.json");
+    if !routine_due(previous.as_ref()) && size_check_recent(&marker) {
+        return;
+    }
+
+    // A herd of finishing builds can all see the same old markers. Never wait
+    // on another observer; recheck both markers if it finished in the meantime.
+    // This lock must not gate low-space recovery or grant collection authority.
+    let Ok(Some(_observer)) = crate::lease::PostCommandLock::try_new(root) else {
+        return;
+    };
+    let routine_due = routine_due(last_automatic_gc(root).as_ref());
+    let outgrown = !size_check_recent(&marker) && size_check_outgrown(root, config, &marker);
     if routine_due || outgrown {
         let _ = run_automatic_gc(root, config, outgrown);
     }
 }
 
-/// Measure the cache at most every 15 minutes of use, and less often when
-/// measuring is slow, so that it never costs more than about one percent.
-fn size_check_outgrown(root: &RootHandle, config: &Config) -> bool {
-    let marker = root.control().join("last-size-check.json");
-    let previous = fs::read(&marker)
+/// Measure at most every 15 minutes of use, less often when measuring is slow.
+fn size_check_recent(marker: &Path) -> bool {
+    let previous = fs::read(marker)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-    if let Some(previous) = previous {
-        let checked = previous["checked_unix"].as_u64().unwrap_or(0);
-        let took = previous["took_ms"].as_u64().unwrap_or(0);
-        if now_unix().saturating_sub(checked) < (took / 10).max(900) {
-            return false;
-        }
-    }
+    previous.is_some_and(|stamp| {
+        let checked = stamp["checked_unix"].as_u64().unwrap_or(0);
+        let took = stamp["took_ms"].as_u64().unwrap_or(0);
+        now_unix().saturating_sub(checked) < (took / 10).max(900)
+    })
+}
+
+fn size_check_outgrown(root: &RootHandle, config: &Config, marker: &Path) -> bool {
     let started = std::time::Instant::now();
     let outgrown = gc::size_limit_exceeded(root, &config.gc).unwrap_or(false);
     let _ = write_json_atomic(
-        &marker,
+        marker,
         &serde_json::json!({
             "checked_unix": now_unix(),
             "took_ms": started.elapsed().as_millis() as u64,

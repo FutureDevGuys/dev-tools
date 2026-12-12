@@ -83,6 +83,25 @@ fn uv_completion_skips_only_recognized_global_options() {
 }
 
 #[test]
+fn uvx_root_completion_accepts_native_prefixes_and_attached_values() {
+    for args in [
+        vec!["--offline", "--generate-shell-completion", "zsh"],
+        vec!["--generate-shell-completion=fish"],
+        vec!["--color", "never", "--generate-shell-completion=bash"],
+        vec!["-qn", "--generate-shell-completion"],
+    ] {
+        assert_eq!(
+            classify_invocation(
+                "UVX.EXE",
+                &args.iter().map(OsString::from).collect::<Vec<_>>()
+            ),
+            Dispatch::Delegate,
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn completion_words_in_workloads_and_unknown_grammars_keep_routing() {
     for args in [
         vec![],
@@ -102,13 +121,46 @@ fn completion_words_in_workloads_and_unknown_grammars_keep_routing() {
     ] {
         assert_eq!(classify(&args), Dispatch::Adapter(Adapter::Uv), "{args:?}");
     }
-    assert_eq!(
-        classify_invocation(
-            "uvx",
-            &["--quiet".into(), "--generate-shell-completion".into()]
-        ),
-        Dispatch::Adapter(Adapter::Uv)
-    );
+    for args in [
+        vec!["--offline", "tool", "--generate-shell-completion=fish"],
+        vec!["--", "--generate-shell-completion", "zsh"],
+        vec!["--directory", "--generate-shell-completion", "tool"],
+        vec!["--directory=--generate-shell-completion=zsh", "tool"],
+        vec!["--from", "tool", "--generate-shell-completion", "fish"],
+        vec!["--unknown", "--generate-shell-completion=fish"],
+        vec!["--generate-shell-completion-extra=zsh"],
+        vec!["--quiet", "generate-shell-completion", "fish"],
+        vec!["python", "dir"],
+    ] {
+        assert_eq!(
+            classify_invocation("uvx", &args.iter().map(OsString::from).collect::<Vec<_>>()),
+            Dispatch::Adapter(Adapter::Uv),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn shell_path_queries_are_not_tool_executions_or_managed_cache_queries() {
+    for group in ["tool", "python"] {
+        for args in [
+            vec![group, "dir"],
+            vec!["--offline", group, "dir", "--bin"],
+            vec!["--color", "never", group, "dir"],
+        ] {
+            assert_eq!(classify(&args), Dispatch::Delegate, "{args:?}");
+        }
+        for args in [
+            vec![group, "run", "dir"],
+            vec!["--project", group, "dir"],
+            vec!["run", group, "dir"],
+            vec!["--", group, "dir"],
+            vec![group, "dir-extra"],
+        ] {
+            assert_eq!(classify(&args), Dispatch::Adapter(Adapter::Uv), "{args:?}");
+        }
+    }
+    assert_eq!(classify(&["cache", "dir"]), Dispatch::Adapter(Adapter::Uv));
 }
 
 #[cfg(unix)]
@@ -216,7 +268,7 @@ mod native {
         assert_eq!(output.stderr, b"unset\nunset\n");
     }
 
-    fn completions() -> Vec<(&'static str, Vec<OsString>)> {
+    fn shell_requests() -> Vec<(&'static str, Vec<OsString>)> {
         [
             ("uv", vec!["generate-shell-completion", "bash"]),
             ("uv", vec!["--quiet", "generate-shell-completion", "zsh"]),
@@ -239,6 +291,18 @@ mod native {
                 ],
             ),
             ("uvx", vec!["--generate-shell-completion", "fish"]),
+            (
+                "uvx",
+                vec!["--offline", "--generate-shell-completion", "zsh"],
+            ),
+            ("uvx", vec!["--generate-shell-completion=fish"]),
+            ("uvx", vec!["--quiet", "--generate-shell-completion"]),
+            (
+                "uvx",
+                vec!["--color", "never", "--generate-shell-completion=bad"],
+            ),
+            ("uv", vec!["--offline", "tool", "dir", "--bin"]),
+            ("uv", vec!["python", "dir"]),
         ]
         .into_iter()
         .map(|(name, args)| (name, args.into_iter().map(OsString::from).collect()))
@@ -263,11 +327,12 @@ mod native {
     }
 
     #[test]
-    fn completion_bypasses_invalid_configuration_without_creating_cache_state() {
+    fn shell_discovery_bypasses_invalid_configuration_without_creating_cache_state() {
         let fixture = Fixture::new();
         fs::write(&fixture.config, b"invalid TOML [").unwrap();
+        fs::write(fixture.home.path().join("Cargo.toml"), b"[workspace]\n").unwrap();
         let before = snapshot(fixture.home.path());
-        for (name, args) in completions() {
+        for (name, args) in shell_requests() {
             for exit in [0, 2, 23] {
                 assert_native(&fixture.run(name, &args, exit), &args, exit);
             }
@@ -287,7 +352,7 @@ mod native {
     }
 
     #[test]
-    fn completion_bypasses_exclusive_maintenance_and_preserves_cache_state() {
+    fn shell_discovery_bypasses_exclusive_maintenance_and_preserves_cache_state() {
         let fixture = Fixture::new();
         let root = RootHandle::initialize(&fixture.home.path().join("cache-root")).unwrap();
         let config = Config {
@@ -302,7 +367,7 @@ mod native {
         )
         .unwrap();
         let before = snapshot(&root.root);
-        for (name, args) in completions() {
+        for (name, args) in shell_requests() {
             for exit in [0, 2, 23] {
                 assert_native(&fixture.run(name, &args, exit), &args, exit);
             }
