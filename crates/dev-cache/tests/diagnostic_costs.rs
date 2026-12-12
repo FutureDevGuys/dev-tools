@@ -176,7 +176,7 @@ fn last_automatic_gc_observation_reports_permission_denied_without_repair() {
     let bytes = b"{\"schema_version\":1,\"complete\":true}";
     fs::write(&marker, bytes).unwrap();
     let permissions = fs::metadata(&marker).unwrap().permissions();
-    fs::set_permissions(&marker, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o000)).unwrap();
     // A process with DAC override can still read a mode-zero file.
     if let Err(error) = fs::read(&marker) {
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
@@ -551,27 +551,43 @@ fn diagnostics_read_each_owned_intercept_once_per_invocation() {
         .unwrap(),
     )
     .unwrap();
-    let path = CString::new(target.as_os_str().as_bytes()).unwrap();
-    for args in [&["status"][..], &["doctor"][..]] {
+    // Only the first native executable is probed for its version. Reads
+    // further down PATH here come from checking for stale intercept copies.
+    let later = temp.path().join("later");
+    fs::create_dir(&later).unwrap();
+    let candidate = later.join("bun");
+    let check = |args: &[&str], expected: &str, expect_read: bool| {
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         assert!(fd >= 0, "{}", std::io::Error::last_os_error());
         let mut watch = unsafe { fs::File::from_raw_fd(fd) };
-        let wd = unsafe {
-            libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_ACCESS | libc::IN_CLOSE_NOWRITE)
+        let add_watch = |file: &Path| {
+            let path = CString::new(file.as_os_str().as_bytes()).unwrap();
+            let wd = unsafe {
+                libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_ACCESS | libc::IN_CLOSE_NOWRITE)
+            };
+            assert!(wd >= 0, "{}", std::io::Error::last_os_error());
+            wd
         };
-        assert!(wd >= 0, "{}", std::io::Error::last_os_error());
+        let canonical_wd = add_watch(&target);
+        let later_wd = add_watch(&candidate);
         let output = command(temp.path(), &root)
             .env("XDG_DATA_HOME", &data)
             .env(
                 "PATH",
-                std::env::join_paths([&intercepts, &native]).unwrap(),
+                std::env::join_paths([&intercepts, &native, &later]).unwrap(),
             )
             .args(args)
             .output()
             .unwrap();
-        assert!(output.status.success(), "{output:?}");
+        let routed = expected == "routed";
+        let doctor = args == ["doctor"];
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(doctor && !routed)),
+            "{output:?}"
+        );
         let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        if args == ["doctor"] {
+        if doctor {
             let entry = result["activation"]["entrypoints"]
                 .as_array()
                 .unwrap()
@@ -580,17 +596,26 @@ fn diagnostics_read_each_owned_intercept_once_per_invocation() {
                 .unwrap();
             assert_eq!(entry["owned"], true);
             assert_eq!(entry["intercept_digest"], digest);
-            assert_eq!(entry["state"], "routed");
+            assert_eq!(entry["state"], expected);
         } else {
-            assert_eq!(result["routing_complete"], true);
+            assert_eq!(result["routing_complete"], routed);
         }
         let mut events = [0_u8; 4096];
         let len = watch.read(&mut events).unwrap();
+        let mut candidate_read = false;
         let mut read = false;
         let mut reads = 0;
         // A watch on the file has no variable-length event name.
-        for event in events[..len].chunks_exact(size_of::<libc::inotify_event>()) {
+        let (events, remainder) = events[..len].as_chunks::<{ size_of::<libc::inotify_event>() }>();
+        assert!(remainder.is_empty());
+        for event in events {
             let mask = u32::from_ne_bytes(event[4..8].try_into().unwrap());
+            let wd = i32::from_ne_bytes(event[..4].try_into().unwrap());
+            if wd == later_wd {
+                candidate_read |= mask & libc::IN_ACCESS != 0;
+                continue;
+            }
+            assert_eq!(wd, canonical_wd);
             if mask & libc::IN_ACCESS != 0 {
                 read = true;
             }
@@ -600,7 +625,24 @@ fn diagnostics_read_each_owned_intercept_once_per_invocation() {
             }
         }
         assert_eq!(reads, 1, "{args:?}");
-    }
+        assert_eq!(candidate_read, expect_read, "{args:?}: {expected}");
+    };
+    let run = |bytes: &[u8], state: &str, read: bool| {
+        fs::write(&candidate, bytes).unwrap();
+        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
+        for args in [&["status"][..], &["doctor"][..]] {
+            check(args, state, read);
+        }
+    };
+    run(b"different length", "routed", false);
+    run(b"#!/bin/sh\nexit 91\n", "routed", true);
+    run(payload, "stale_intercept_precedence", true);
+    fs::write(later.join("bun.dev-cache-intercept.json"), "{}").unwrap();
+    run(
+        b"changed since activation",
+        "stale_intercept_precedence",
+        false,
+    );
 }
 
 #[cfg(unix)]
