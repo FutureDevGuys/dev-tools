@@ -798,6 +798,7 @@ fn status_adapter_details(
     let mut abstentions = Vec::new();
     let mut override_reasons = Vec::new();
     let mut applicable_adapters = HashSet::new();
+    let mut cargo_build_dir_capable = None;
     let current_dir = env::current_dir()?;
     let inherited: HashMap<String, String> = env::vars().collect();
     for adapter in [
@@ -836,17 +837,22 @@ fn status_adapter_details(
                 abstentions.push(format!("{name}: executable not found"));
             }
             let version = real.as_ref().and_then(|program| {
-                probes
-                    .stdout(program, adapter.version_args())
-                    .map(|stdout| {
-                        String::from_utf8_lossy(&stdout)
-                            .lines()
-                            .next()
-                            .unwrap_or_default()
-                            .trim()
-                            .to_owned()
-                    })
+                let stdout = if adapter == Adapter::Cargo {
+                    // Diagnostics must not ask a Rustup proxy to install a toolchain.
+                    // Reuse this bounded observation only for this same invocation context.
+                    let stdout = cargo_intercept::cargo_version_stdout(program, &[], None).ok()?;
+                    cargo_build_dir_capable =
+                        cargo_intercept::supports_build_dir_version(&stdout).ok();
+                    Cow::Owned(stdout)
+                } else {
+                    probes.stdout(program, adapter.version_args())?
+                };
+                let text = String::from_utf8_lossy(&stdout);
+                text.lines()
+                    .next()
+                    .map(str::trim)
                     .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
             });
             adapter_versions.insert(name.clone(), version);
             let applicable = real
@@ -940,8 +946,8 @@ fn status_adapter_details(
             .and_then(|real| real.as_deref())
         {
             let args = [OsString::from("build")];
-            let result = if cargo_intercept::cargo_supports_build_dir(real, &args) {
-                cargo_outputs::target_dir(
+            let result = match cargo_build_dir_capable {
+                Some(true) => cargo_outputs::target_dir(
                     root,
                     &cargo_outputs::Invocation {
                         real,
@@ -949,9 +955,9 @@ fn status_adapter_details(
                         args: &args,
                     },
                     &current_dir,
-                )
-            } else {
-                Err(anyhow::anyhow!("Cargo 1.91 or newer is required"))
+                ),
+                Some(false) => Err(anyhow::anyhow!("Cargo 1.91 or newer is required")),
+                None => Err(anyhow::anyhow!("Cargo version unavailable or unrecognized")),
             };
             match result {
                 Ok(path) => effective_paths
