@@ -6,7 +6,7 @@ owner: dev-auth
 # ADR 0147: A `sudo-rs` stand-in hands calls inside a grant to classic sudo
 
 status: proposed
-verification: hermetic source tests pass; native acceptance pending
+verification: hermetic tests, native setup and ungranted dispatch passed. Full native acceptance remains pending.
 
 ## Context
 
@@ -51,4 +51,6 @@ The plan records the path's current state, and the grant payload records the lin
 
 Hermetic tests cover the routing decision with injected looks: an affirmative look executes `/usr/bin/sudo` with the identical argv, a negative or failed look executes `/usr/bin/sudo-rs`, a missing program exits 127, and a real execution of an absent program returns without replacing the process. They cover a job cgroup that routes without a marker, an absent runtime and a runtime that root does not own. Setup tests in a temporary directory cover the link operations that apply, restoration, repair and uninstall use: publishing, keeping, removing and restoring the link, and refusing a foreign file or symlink. They also cover the ownership rule. The component paths themselves are root-owned, so these call sites have no hermetic test. A source build of the executable, run through a symlink named `sudo-rs` outside a grant, printed the version of the real sudo-rs 0.2.16.
 
-Native acceptance remains pending. It needs a package update through `sudo-rs` under a user grant and under `privilege run`, the same update outside any grant, and signed setup, restoration and uninstall of the link.
+On 2026-12-11, native Linux setup upgraded Dev Auth from 0.5.7 to [0.5.9](https://github.com/FutureDevGuys/dev-tools/releases/tag/dev-auth%2Fv0.5.9) and verified its converged plan. The root-owned `/usr/local/bin/sudo-rs` link resolved to `/usr/local/lib/dev-auth/versions/0.5.9/dev-auth`. With no active administrator grant, `sudo-rs --version` printed sudo-rs 0.2.16. In a separate terminal without cached authorization, `sudo-rs -n true` reported that authentication was required and exited 1. The real sudo-rs still warned about the classic sudoers entries.
+
+Native acceptance still needs a package update through `sudo-rs` under a user grant and under `privilege run`, the same update outside any grant, and signed restoration and uninstall of the link.
