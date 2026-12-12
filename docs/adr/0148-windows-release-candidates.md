@@ -6,7 +6,7 @@ owner: dev-tools
 # ADR 0148: Windows release candidates for Update All and SyncConfigs
 
 status: proposed
-verification: standalone Windows candidates verified, signed release comparison pending
+verification: standalone Windows binaries reproduced, signed sets compared and public downloads verified
 
 ## Decision
 
@@ -35,4 +35,4 @@ The same digests were checked on a native Windows desktop before execution under
 
 JSON and TOML overlays preserved local fields, the owner and permissions, including a protected DACL. Repeats left timestamps alone and check mode passed. Two cooperating writers preserved both edits after retry. A changed file and a substituted file during contention were each preserved with exit 1. The retained recovery journal had a protected owner-only DACL with one explicit grant. After forced process termination during staging, a retry completed the interrupted operation. As documented in the [overlay contract](../sync-configs.md), external editors must be quiescent during publication. An external write between final validation and rename is outside the cooperating-writer guarantee.
 
-This admission covers only these standalone executables. Signed set comparison and verification of anonymously downloaded assets remain release gates.
+This admission covers only these standalone executables. Two independently constructed signed release sets compared equal. Publication and a separate verification pass checked anonymous downloads of [Update All 0.1.23](https://github.com/FutureDevGuys/dev-tools/releases/tag/update-all%2Fv0.1.23) at generation 24 and [SyncConfigs 0.4.1](https://github.com/FutureDevGuys/dev-tools/releases/tag/sync-configs%2Fv0.4.1) at generation 20. The downloaded Windows files matched the digests above.
