@@ -417,3 +417,32 @@ An unexpected error occurred while executing the command:
         .as_deref()
         .is_some_and(|note| note.contains("0x8a150003")));
 }
+
+#[test]
+fn timeout_reaps_the_process_holding_the_capture_pipe() {
+    use crate::util::process::{process_exit_output, process_timed_out, run_capture};
+    use std::time::{Duration, Instant};
+
+    // cmd waits for its own child. Killing only cmd leaves that child holding
+    // the inherited output pipe and blocks the reader until its sleep ends.
+    let started = Instant::now();
+    let error = run_capture(
+        "cmd.exe",
+        [
+            "/d",
+            "/c",
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Write-Output 'child-started'; Start-Sleep -Seconds 15",
+        ],
+        Some(Duration::from_secs(4)),
+    )
+    .expect_err("the child outlasts the deadline");
+    assert!(process_timed_out(&error));
+    assert!(process_exit_output(&error)
+        .unwrap()
+        .contains("child-started"));
+    assert!(started.elapsed() < Duration::from_secs(10));
+}

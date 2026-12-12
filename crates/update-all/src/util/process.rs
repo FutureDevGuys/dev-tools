@@ -13,6 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wait_timeout::ChildExt;
 
 use crate::util::cancel;
+#[cfg(windows)]
+#[path = "windows_job.rs"]
+mod windows_job;
 #[cfg(unix)]
 use std::fs::File;
 #[cfg(unix)]
@@ -990,6 +993,10 @@ where
     }
 
     let deadline = CommandDeadline::new(timeout);
+    #[cfg(windows)]
+    let (mut child, job) = windows_job::spawn(&mut cmd)
+        .with_context(|| format!("spawn {} in a job", resolved_program.display()))?;
+    #[cfg(not(windows))]
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawn {}", resolved_program.display()))?;
@@ -1067,29 +1074,24 @@ where
         cancel_check.clone(),
         guard_state.clone(),
     );
-    // Settle the same owners on failure as on success. In particular, a
-    // deadline must not abandon captured progress or an input writer before
-    // the caller decides whether to run another command.
+    // A direct child can exit while descendants still own the pipes. Keep
+    // termination available through the last reader and pending input writer.
     stdin_writer_stop.store(true, Ordering::SeqCst);
+    #[cfg(windows)]
+    let terminate = || drop(job);
+    #[cfg(not(windows))]
+    let mut terminate = || terminate_child(&mut child, managed_process_group);
     if status.is_err() {
-        terminate_child(&mut child, managed_process_group);
+        terminate();
         let _ = child.wait();
-    }
-    // The direct child may exit while its descendants still hold the pipes.
-    // Retain its observed status, but keep owning cancellation of that group
-    // until capture drains and pending input settles; a blocked input writer
-    // must not prevent cancel-one from releasing those descendants.
-    if status.is_ok()
-        && wait_for_pipe_readers(
-            &mut child,
-            managed_process_group,
-            [&stdout_reader, &stderr_reader],
-            stdin_writer.as_ref(),
-            cancel_check.as_ref(),
-            guard_state.as_ref(),
-            deadline,
-        )
-    {
+    } else if wait_for_pipe_readers(
+        terminate,
+        [&stdout_reader, &stderr_reader],
+        stdin_writer.as_ref(),
+        cancel_check.as_ref(),
+        guard_state.as_ref(),
+        deadline,
+    ) {
         status = Err(WaitOutcome::TimedOut);
     }
     if let Some(handle) = stdin_writer {
@@ -1273,8 +1275,7 @@ where
     let reader = Some(reader);
     if status.is_ok()
         && wait_for_pipe_readers(
-            &mut child,
-            managed_process_group,
+            || terminate_child(&mut child, managed_process_group),
             [&reader, &None],
             Some(&stdin_writer),
             Some(&cancel_check),
@@ -1775,15 +1776,14 @@ fn looks_like_partial_interactive_prompt(line_buf: &[u8]) -> bool {
 }
 
 fn wait_for_pipe_readers(
-    child: &mut std::process::Child,
-    managed_process_group: bool,
+    terminate: impl FnOnce(),
     readers: [&Option<JoinHandle<Vec<u8>>>; 2],
     stdin_writer: Option<&JoinHandle<()>>,
     cancel_check: Option<&Arc<dyn Fn() -> bool + Send + Sync>>,
     guard_state: Option<&Arc<CaptureGuardState>>,
     deadline: CommandDeadline,
 ) -> bool {
-    let mut cleanup_requested = false;
+    let mut terminate = Some(terminate);
     let mut timed_out = false;
     while readers
         .iter()
@@ -1793,19 +1793,16 @@ fn wait_for_pipe_readers(
         if let Some(state) = guard_state {
             state.mark_stall_if_needed();
         }
-        if !cleanup_requested
-            && (cancel::is_cancel_requested()
+        if terminate.is_some() {
+            let cancelled = cancel::is_cancel_requested()
                 || cancel_check.is_some_and(|cb| cb())
-                || guard_state.is_some_and(|state| state.reason().is_some()))
-        {
-            terminate_child(child, managed_process_group);
-            cleanup_requested = true;
-        } else if !cleanup_requested && deadline.expired() {
-            // The direct child's exit does not settle its captured command.
-            // Keep the original deadline through owned descendant I/O cleanup.
-            timed_out = true;
-            terminate_child(child, managed_process_group);
-            cleanup_requested = true;
+                || guard_state.is_some_and(|state| state.reason().is_some());
+            if cancelled || deadline.expired() {
+                timed_out = !cancelled;
+                if let Some(stop) = terminate.take() {
+                    stop();
+                }
+            }
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -1898,6 +1895,7 @@ impl Drop for OnExitGuard {
     }
 }
 
+#[cfg(not(windows))]
 fn terminate_child(child: &mut std::process::Child, managed_process_group: bool) {
     #[cfg(unix)]
     {
