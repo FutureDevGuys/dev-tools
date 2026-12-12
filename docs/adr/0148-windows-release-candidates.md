@@ -6,7 +6,7 @@ owner: dev-tools
 # ADR 0148: Windows release candidates for Update All and SyncConfigs
 
 status: proposed
-verification: pending
+verification: standalone Windows candidates verified, signed release comparison pending
 
 ## Decision
 
@@ -21,3 +21,18 @@ Compare the generated resources with equivalent `llvm-rc` output byte for byte. 
 ## Runtime acceptance
 
 Before the first Windows-bearing release, run the product standard's native qualification and reproduce the complete release set. Update All's Windows workload can run from a standalone executable with Windows task selection. Managed Dev Tools update and rollback commands return unsupported on Windows until the native installation authority is accepted. SyncConfigs must pass its native custody and replacement checks before claiming Windows support.
+
+## Standalone acceptance for 58d90e6
+
+[Push build](https://github.com/FutureDevGuys/dev-tools/actions/runs/48903343466) and [independent dispatch](https://github.com/FutureDevGuys/dev-tools/actions/runs/48903351502) built `58d90e6105162d1812246bd7bd4bd8bd0027db30` with Rust 1.100.1 on fresh Windows Server 2025 runners. Both jobs checked packaged identity, manifests, resources and behavior, and ran the Windows task, transaction, overlay and standalone tests. Each downloaded archive matched its provider digest. Both extracted file sets matched byte for byte.
+
+| Windows x86-64 product | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Update All 0.1.23 | 10629120 | `62cab0c41810531cfce85f22d517183a814346497ec7d424d5632b4049490edb` |
+| SyncConfigs 0.4.1 | 5355520 | `6a15a5452417b24b120628dc84f460c37f446d3fa116ef2e888e5574af30ccde` |
+
+The same digests were checked on a native Windows desktop before execution under a restricted non-administrator token. In a disposable directory with spaces, both programs activated from an earlier candidate, rolled back to that candidate and activated again. The externally managed file replacements verified both build identities and the restored byte digests. Update All initialized and validated configuration, completed the selected local task and stopped a timed-out nested command before its delayed write. Managed updates remain unsupported.
+
+JSON and TOML overlays preserved local fields, the owner and permissions, including a protected DACL. Repeats left timestamps alone and check mode passed. Two cooperating writers preserved both edits after retry. A changed file and a substituted file during contention were each preserved with exit 1. The retained recovery journal had a protected owner-only DACL with one explicit grant. After forced process termination during staging, a retry completed the interrupted operation. As documented in the [overlay contract](../sync-configs.md), external editors must be quiescent during publication. An external write between final validation and rename is outside the cooperating-writer guarantee.
+
+This admission covers only these standalone executables. Signed set comparison and verification of anonymously downloaded assets remain release gates.

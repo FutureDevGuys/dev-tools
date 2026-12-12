@@ -30,7 +30,22 @@ pub(super) struct WindowsBuild<'a> {
 }
 
 // Add an exact build only after independent reproduction and native acceptance (ADR 0148).
-const ACCEPTED_WINDOWS_BUILDS: &[WindowsBuild<'static>] = &[];
+const ACCEPTED_WINDOWS_BUILDS: &[WindowsBuild<'static>] = &[
+    WindowsBuild {
+        product: "update-all",
+        version: "0.1.23",
+        source_commit: "58d90e6105162d1812246bd7bd4bd8bd0027db30",
+        length: 10_629_120,
+        sha256: "62cab0c41810531cfce85f22d517183a814346497ec7d424d5632b4049490edb",
+    },
+    WindowsBuild {
+        product: "sync-configs",
+        version: "0.4.1",
+        source_commit: "58d90e6105162d1812246bd7bd4bd8bd0027db30",
+        length: 5_355_520,
+        sha256: "6a15a5452417b24b120628dc84f460c37f446d3fa116ef2e888e5574af30ccde",
+    },
+];
 
 pub(super) fn require_windows_acceptance(build: WindowsBuild<'_>) -> Result<()> {
     if !ACCEPTED_WINDOWS_BUILDS.contains(&build) {
@@ -43,6 +58,42 @@ pub(super) fn require_windows_acceptance(build: WindowsBuild<'_>) -> Result<()> 
 mod tests {
     use super::*;
     use dev_tools_release::{ManifestArtifact, ProductManifestSpec};
+
+    #[test]
+    fn admission_binds_every_field_of_the_reproduced_windows_build() {
+        let accepted = || WindowsBuild {
+            product: "update-all",
+            version: "0.1.23",
+            source_commit: "58d90e6105162d1812246bd7bd4bd8bd0027db30",
+            length: 10_629_120,
+            sha256: "62cab0c41810531cfce85f22d517183a814346497ec7d424d5632b4049490edb",
+        };
+        require_windows_acceptance(accepted()).unwrap();
+        for changed in [
+            WindowsBuild {
+                product: "sync-configs",
+                ..accepted()
+            },
+            WindowsBuild {
+                version: "0.1.24",
+                ..accepted()
+            },
+            WindowsBuild {
+                source_commit: "2cdc2a0b106e3aeedb4eb5c39aa52d83383c4c45",
+                ..accepted()
+            },
+            WindowsBuild {
+                length: 10_629_121,
+                ..accepted()
+            },
+            WindowsBuild {
+                sha256: "6a15a5452417b24b120628dc84f460c37f446d3fa116ef2e888e5574af30ccde",
+                ..accepted()
+            },
+        ] {
+            assert!(require_windows_acceptance(changed).is_err());
+        }
+    }
 
     #[test]
     fn legacy_publication_is_limited_to_exact_bootstrap_identity() {
