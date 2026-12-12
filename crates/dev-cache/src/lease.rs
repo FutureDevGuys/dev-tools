@@ -13,6 +13,17 @@ use dev_tools_installation::lock_is_contended;
 use crate::root::RootHandle;
 use crate::util::{now_unix, write_json_atomic};
 
+#[cfg(target_os = "linux")]
+mod blocker;
+
+#[cfg(target_os = "linux")]
+use blocker::holder_hint;
+
+#[cfg(not(target_os = "linux"))]
+fn holder_hint(_: &File) -> String {
+    String::new()
+}
+
 /// How long a command waits for a collection to let go of one entry. A claim
 /// lasts for a rename, or while an sccache server stops, at most 30 seconds.
 const ENTRY_WAIT: Duration = Duration::from_secs(60);
@@ -83,21 +94,34 @@ impl RootLease {
     pub fn shared(root: &RootHandle, operation: &str) -> Result<Self> {
         let started = Instant::now();
         loop {
-            if let Some(lease) = Self::try_shared(root, operation)? {
+            if let Some(lease) = Self::try_shared_since(root, operation, Some(started))? {
                 return Ok(lease);
-            }
-            if started.elapsed() >= ROOT_WAIT {
-                bail!("cache root is busy with exclusive maintenance; routed setup did not start");
             }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
 
     pub(crate) fn try_shared(root: &RootHandle, operation: &str) -> Result<Option<Self>> {
+        Self::try_shared_since(root, operation, None)
+    }
+
+    fn try_shared_since(
+        root: &RootHandle,
+        operation: &str,
+        started: Option<Instant>,
+    ) -> Result<Option<Self>> {
         let file = lock_file(root)?;
         match FileExt::try_lock_shared(&file) {
             Ok(()) => {}
-            Err(error) if lock_is_contended(&error) => return Ok(None),
+            Err(error) if lock_is_contended(&error) => {
+                if started.is_some_and(|start| start.elapsed() >= ROOT_WAIT) {
+                    bail!(
+                        "cache root is busy with exclusive maintenance; routed setup did not start; lock: control/root.lock{}",
+                        holder_hint(&file)
+                    );
+                }
+                return Ok(None);
+            }
             Err(error) => return Err(error).context("acquire shared cache-root setup lease"),
         }
         let id = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
@@ -141,10 +165,13 @@ impl RootLease {
                     Err(error) => return Err(error).context("lock a cache entry for use"),
                 }
                 if started.elapsed() >= ENTRY_WAIT {
-                    bail!("a cache collection has held an entry this command needs for too long");
+                    bail!("timed out waiting for a cache entry; lock: control/entry-locks/{slot}.lock");
                 }
                 if !announced && started.elapsed() >= Duration::from_secs(2) {
-                    eprintln!("dev-cache: waiting for a cache collection to finish with an entry this command needs");
+                    eprintln!(
+                        "dev-cache: waiting for a cache entry; lock: control/entry-locks/{slot}.lock{}",
+                        holder_hint(&file)
+                    );
                     announced = true;
                 }
                 std::thread::sleep(Duration::from_millis(20));

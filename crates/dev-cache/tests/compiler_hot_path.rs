@@ -143,6 +143,24 @@ impl Fixture {
 }
 
 #[test]
+fn blocked_compiler_reports_the_root_lock_without_starting_the_compiler() {
+    let fixture = Fixture::new();
+    let holder = dev_cache::lease::RootLease::exclusive(&fixture.root).unwrap();
+    let failed = fixture.command("cc").assert().code(12).stdout("");
+    let message = std::str::from_utf8(&failed.get_output().stderr).unwrap();
+    assert!(message.contains("control/root.lock"), "{message}");
+    assert!(!message.contains("unsupported-option"));
+    assert_eq!(message.lines().count(), 1);
+    drop(holder);
+    fixture
+        .command("cc")
+        .assert()
+        .code(1)
+        .stdout("probe-output\n")
+        .stderr("unsupported-option\n");
+}
+
+#[test]
 fn compiler_cache_launchers_do_not_trigger_automatic_gc() {
     for name in ["ccache", "sccache"] {
         let fixture = Fixture::new();
