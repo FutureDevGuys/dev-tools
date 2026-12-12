@@ -377,6 +377,145 @@ esac
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn diagnostic_cargo_version_uses_one_no_install_observation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = RootHandle::initialize(&temp.path().join("cache-root")).unwrap();
+    let tools = temp.path().join("tools");
+    let sysroot = temp.path().join("sysroot");
+    fs::create_dir(&tools).unwrap();
+    fs::create_dir(&sysroot).unwrap();
+    let manifest = temp.path().join("Cargo.toml");
+    fs::write(&manifest, "[workspace]\n").unwrap();
+    let config = temp.path().join("config.toml");
+    let log = temp.path().join("cargo-argv");
+    for (name, script) in [
+        (
+            "cargo",
+            r#"#!/bin/sh
+set -eu
+printf '%s|%s|%s\n' "$*" "${RUSTUP_AUTO_INSTALL-unset}" "${DEV_CACHE_MODE-unset}" >> "$PROBE_LOG"
+test "${RUSTUP_AUTO_INSTALL-}" = 0
+test "${DEV_CACHE_MODE-}" = off
+case "$*" in
+  --version)
+    case "$VERSION" in
+      oversized) printf 'cargo 1.92.0 (fixture)\n%65537s' x ;;
+      failed) printf 'cargo 1.92.0 (fixture)\n'; exit 17 ;;
+      *) printf 'cargo %s (fixture)\n' "$VERSION" ;;
+    esac ;;
+  'locate-project --workspace --message-format=json') printf '%s\n' "$LOCATED_WORKSPACE" ;;
+  '--version --verbose') printf 'cargo %s (fixture)\ncommit-hash: fixture\n' "$VERSION" ;;
+  *) exit 91 ;;
+esac
+"#,
+        ),
+        (
+            "rustc",
+            r#"#!/bin/sh
+set -eu
+test "$RUSTUP_AUTO_INSTALL" = 0
+test "$DEV_CACHE_MODE" = off
+case "$*" in
+  '--version --verbose') printf 'rustc 1.92.0 (fixture)\ncommit-hash: fixture\nhost: fixture-unknown-linux-gnu\n' ;;
+  '--print sysroot') printf '%s\n' "$FIXTURE_SYSROOT" ;;
+  *) exit 92 ;;
+esac
+"#,
+        ),
+    ] {
+        let path = tools.join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let located = serde_json::json!({"root": manifest}).to_string();
+    for (subcommand, final_outputs, version, supported) in [
+        ("status", false, "1.92.0", false),
+        ("status", true, "1.92.0", true),
+        ("doctor", true, "1.92.0", true),
+        ("status", true, "1.90.0", false),
+        ("status", true, "unknown", false),
+        ("doctor", true, "oversized", false),
+        ("status", true, "failed", false),
+    ] {
+        let mut settings = dev_cache::config::Config {
+            root: Some(root.root.clone()),
+            ..Default::default()
+        };
+        settings.cargo.final_outputs = final_outputs;
+        settings.write_atomic(&config).unwrap();
+        fs::write(&log, "").unwrap();
+        let output = command(temp.path(), &root)
+            .arg("--config")
+            .arg(&config)
+            .arg(subcommand)
+            .env("PATH", &tools)
+            .env("RUSTUP_AUTO_INSTALL", "1")
+            .env("DEV_CACHE_MODE", "on")
+            .env("PROBE_LOG", &log)
+            .env("VERSION", version)
+            .env("LOCATED_WORKSPACE", &located)
+            .env("FIXTURE_SYSROOT", &sysroot)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(subcommand == "doctor")),
+            "{output:?}"
+        );
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let status = if subcommand == "doctor" {
+            &report["status"]
+        } else {
+            &report
+        };
+        let args = fs::read_to_string(&log).unwrap();
+        let displayed = &status["adapter_versions"]["cargo"];
+        if matches!(version, "oversized" | "failed") {
+            assert!(displayed.is_null(), "{args}");
+        } else {
+            assert_eq!(displayed, &format!("cargo {version} (fixture)"), "{args}");
+        }
+        if final_outputs && !supported {
+            let expected_reason = if version == "1.90.0" {
+                "Cargo 1.91 or newer is required"
+            } else {
+                "Cargo version unavailable or unrecognized"
+            };
+            assert!(status["abstentions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason.as_str().unwrap().ends_with(expected_reason)));
+        }
+        let mut expected = vec!["--version|0|off"];
+        if supported {
+            expected.extend([
+                "locate-project --workspace --message-format=json|0|off",
+                "--version --verbose|0|off",
+            ]);
+            let prefix = root.platform_root.join("outputs/cargo");
+            let paths = status["effective_paths"]["cargo"].as_array().unwrap();
+            let retained = paths
+                .iter()
+                .filter_map(|path| path.as_str())
+                .map(Path::new)
+                .find(|path| path.starts_with(&prefix))
+                .expect("retained output route");
+            assert!(!retained.exists());
+        }
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            expected,
+            "{subcommand}: {args}"
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn diagnostics_read_each_owned_intercept_once_per_invocation() {

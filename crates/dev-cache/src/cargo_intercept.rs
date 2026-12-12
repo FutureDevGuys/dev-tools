@@ -139,6 +139,14 @@ pub(crate) fn cargo_build_dir_capability(
     args: &[OsString],
     cwd: Option<&Path>,
 ) -> Result<bool> {
+    supports_build_dir_version(&cargo_version_stdout(real, args, cwd)?)
+}
+
+pub(crate) fn cargo_version_stdout(
+    real: &Path,
+    args: &[OsString],
+    cwd: Option<&Path>,
+) -> Result<Vec<u8>> {
     let mut command = Command::new(real);
     if let Some(selector) = args
         .first()
@@ -150,7 +158,7 @@ pub(crate) fn cargo_build_dir_capability(
         command.current_dir(cwd);
     }
     command.arg("--version");
-    supports_build_dir_probe(command)
+    run_cargo_version_probe(command)
 }
 
 pub fn rustup_cargo_supports_build_dir(real: &Path, args: &[OsString]) -> bool {
@@ -164,10 +172,10 @@ pub(crate) fn rustup_cargo_build_dir_capability(real: &Path, args: &[OsString]) 
     command
         .args(args[..prefix_len].iter().filter(|arg| *arg != "--install"))
         .arg("--version");
-    supports_build_dir_probe(command)
+    supports_build_dir_version(&run_cargo_version_probe(command)?)
 }
 
-fn supports_build_dir_probe(mut command: Command) -> Result<bool> {
+fn run_cargo_version_probe(mut command: Command) -> Result<Vec<u8>> {
     command
         .env("RUSTUP_AUTO_INSTALL", "0")
         .env("DEV_CACHE_MODE", "off");
@@ -180,11 +188,15 @@ fn supports_build_dir_probe(mut command: Command) -> Result<bool> {
     if !output.status.success() {
         bail!("Cargo capability probe failed");
     }
-    let output = String::from_utf8(output.stdout).context("unrecognized Cargo capability")?;
+    Ok(output.stdout)
+}
+
+pub(crate) fn supports_build_dir_version(stdout: &[u8]) -> Result<bool> {
+    let output = std::str::from_utf8(stdout).context("unrecognized Cargo capability")?;
     if !output.starts_with("cargo ") {
         bail!("unrecognized Cargo capability");
     }
-    let (major, minor) = cargo_version(&output).context("unrecognized Cargo capability")?;
+    let (major, minor) = cargo_version(output).context("unrecognized Cargo capability")?;
     Ok(major > 1 || (major == 1 && minor >= 91))
 }
 
