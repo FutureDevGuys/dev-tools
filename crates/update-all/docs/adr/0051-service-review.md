@@ -5,8 +5,8 @@ owner: dev-tools/update-all
 
 # ADR 0051: Service restart review
 
-status: proposed
-verification: pending
+status: accepted
+verification: verified
 
 ## Context
 
@@ -36,6 +36,8 @@ The scanner must emit two complete count sections with quoted service names. Uns
 ## Runtime acceptance
 
 On Arch, compare the read-only scan with the panel. Skip all, then select one disposable active service and verify its process changes while other services stay untouched. Quit during a slow scan and confirm the terminal returns once with the cancellation artifact written.
+
+On Arch, the installed signed 0.1.24 executable showed the service review after the real scanner found one disposable systemd service. Skipping kept its PID. Selecting it changed the PID, left the control service running with the same PID and cleared the scan. This used a no-op package provider and a test adapter restricted to the approved scanner and disposable unit. With a delayed scanner and persistent review enabled, one quit key terminated the child, recorded exactly one cancellation request, wrote a canceled run and exited with code 3.
 
 ## Supersession conditions
 
