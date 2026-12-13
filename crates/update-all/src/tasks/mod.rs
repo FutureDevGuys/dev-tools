@@ -1,6 +1,7 @@
 mod npm;
 mod package_authority;
 pub(crate) mod recovery;
+mod services;
 
 use crate::completions::{completion_sync, resolve_completion_shells, CompletionSyncArgs};
 use crate::completions::{CompletionSyncRecordStatus, CompletionSyncResult};
@@ -591,6 +592,9 @@ fn journal_dashboard_event(log: &RunLogSink, event: &DashboardEvent) -> Result<(
             "task_input_state_changed",
             Some(id),
             serde_json::json!({"enabled": enabled}),
+        ),
+        DashboardEvent::ServiceRestartRequested { id, units, .. } => log.write_event(
+            "service_restart_requested", Some(id), serde_json::json!({"units": units}),
         ),
         DashboardEvent::PromptRequested {
             id,
@@ -1469,6 +1473,28 @@ impl SyncContext {
         }
     }
 
+    fn terminal_lease(&self, task_id: &str) -> Result<std::sync::MutexGuard<'_, ()>> {
+        loop {
+            if cancel::is_cancel_requested()
+                || self
+                    .runtime_control
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.should_cancel(task_id))
+            {
+                return Err(anyhow::anyhow!(crate::Cancelled));
+            }
+            match self.privilege_session.terminal_gate.try_lock() {
+                Ok(lease) => return Ok(lease),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    thread::sleep(Duration::from_millis(25))
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    bail!("foreground terminal lease is unavailable")
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)] // Reason: interactive execution mode is fully explicit by design.
     fn run_command_with_policy_mode(
         &self,
@@ -1481,29 +1507,9 @@ impl SyncContext {
         replay_policy: CommandReplayPolicy,
     ) -> Result<String> {
         let native_terminal = matches!(io, CommandIo::Terminal | CommandIo::DirectTerminal);
-        let _terminal_lease = if native_terminal {
-            loop {
-                if cancel::is_cancel_requested()
-                    || self
-                        .runtime_control
-                        .as_ref()
-                        .is_some_and(|runtime| runtime.should_cancel(task_id))
-                {
-                    return Err(anyhow::anyhow!(crate::Cancelled));
-                }
-                match self.privilege_session.terminal_gate.try_lock() {
-                    Ok(lease) => break Some(lease),
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        thread::sleep(Duration::from_millis(25))
-                    }
-                    Err(std::sync::TryLockError::Poisoned(_)) => {
-                        bail!("foreground terminal lease is unavailable")
-                    }
-                }
-            }
-        } else {
-            None
-        };
+        let _terminal_lease = native_terminal
+            .then(|| self.terminal_lease(task_id))
+            .transpose()?;
         let foreground_tty = io != CommandIo::Captured;
         let capture_foreground_output = matches!(io, CommandIo::Dashboard | CommandIo::Terminal);
         let mut attempt = 0u32;
@@ -4006,6 +4012,11 @@ fn run_command_task_inner(
     if command_forbids_privilege_replay(ctx, &cmd) {
         policy.retries = 0;
         policy.retry_backoff = Duration::ZERO;
+    }
+    if cmd.report_parser == Some(BuiltinReportParser::ArchUpdateServices)
+        && cmd.program == "checkservices"
+    {
+        return services::run(ctx, spec, &cmd, &policy);
     }
     let execution_path = interactive_execution_path(ctx.host_os, &cmd);
     let effective_interactive = !matches!(execution_path, InteractiveExecutionPath::Standard);
@@ -12519,6 +12530,7 @@ enum InlineNoteKind {
 struct ReportStatusCounts {
     generated: usize,
     restarted: usize,
+    restart_requests: usize,
     updated: usize,
     refreshed: usize,
     recovered: usize,
@@ -12544,6 +12556,7 @@ impl ReportStatusCounts {
             ("completion_generation", TaskReportStatus::Unchanged) => self.unchanged += 1,
             ("completion_generation", TaskReportStatus::Skipped) => self.skipped += 1,
             ("arch_update_services", TaskReportStatus::Updated) => self.restarted += 1,
+            ("arch_update_services", TaskReportStatus::Refreshed) => self.restart_requests += 1,
             ("completion_audit", TaskReportStatus::Passed) => self.passed += 1,
             ("completion_audit", TaskReportStatus::Blocked) => self.warned += 1,
             ("completion_audit", TaskReportStatus::Skipped) => self.skipped += 1,
@@ -12566,6 +12579,9 @@ impl ReportStatusCounts {
         let mut parts = Vec::new();
         if self.generated > 0 {
             parts.push(format!("generated={}", self.generated));
+        }
+        if self.restart_requests > 0 {
+            parts.push(format!("restart_requests={}", self.restart_requests));
         }
         if self.restarted > 0 {
             parts.push(format!("restarted={}", self.restarted));
@@ -14169,7 +14185,7 @@ fn report_status_cell(key: &str, status: TaskReportStatus) -> &'static str {
         },
         "arch_update_services" => match status {
             TaskReportStatus::Updated => "Restarted",
-            TaskReportStatus::Refreshed => "Refreshed",
+            TaskReportStatus::Refreshed => "Restart Requested",
             TaskReportStatus::Passed => "Passed",
             TaskReportStatus::Unchanged => "No Restart",
             TaskReportStatus::Blocked => "Blocked",
@@ -14230,7 +14246,7 @@ fn report_status_note_label(section_key: &str, status: TaskReportStatus) -> &'st
         ("completion_audit", TaskReportStatus::Skipped) => "skip",
         ("completion_audit", TaskReportStatus::Failed) => "fail",
         ("arch_update_services", TaskReportStatus::Updated) => "restarted",
-        ("arch_update_services", TaskReportStatus::Refreshed) => "refreshed",
+        ("arch_update_services", TaskReportStatus::Refreshed) => "restart requested",
         ("arch_update_services", TaskReportStatus::Unchanged) => "no restart",
         ("arch_update_services", TaskReportStatus::Skipped) => "not restarted",
         ("arch_update_services", TaskReportStatus::Failed) => "restart failed",

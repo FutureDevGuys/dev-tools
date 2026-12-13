@@ -668,7 +668,7 @@ fn windows_manager_gates_machine_winget_after_user_scope() {
 }
 
 #[test]
-fn arch_update_services_builtin_declares_interactive_sudo_session() {
+fn service_review_uses_noninteractive_discovery() {
     let tasks = builtin_catalog().expect("builtin catalog");
     let yay = tasks
         .iter()
@@ -699,7 +699,10 @@ fn arch_update_services_builtin_declares_interactive_sudo_session() {
         ),
         _ => (false, false, false, true),
     };
-    assert!(interactive);
+    assert!(!interactive);
+    assert!(
+        matches!(&task.kind, BuiltinTaskKind::Command {program, args, ..} if program == "checkservices" && args == &["-L", "-F", "-P", "-R"])
+    );
     assert!(requires_elevation);
     assert!(needs_sudo_session);
     assert!(!external_window);

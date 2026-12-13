@@ -457,6 +457,11 @@ impl UiModeResolved {
                     while let Ok(event) = rx.recv() {
                         match event {
                             DashboardEvent::UiDone => break,
+                            // Plain output has no selection surface: decline,
+                            // which keeps the safe default of restarting nothing.
+                            DashboardEvent::ServiceRestartRequested { reply, .. } => {
+                                let _ = reply.send(Vec::new());
+                            }
                             DashboardEvent::UiSuspendRequested { ack, .. }
                             | DashboardEvent::UiResumeRequested { ack } => {
                                 // Plain output owns no terminal modes to restore,
@@ -626,6 +631,13 @@ pub enum DashboardEvent {
         canceled: bool,
         had_failures: bool,
         completed_at: Instant,
+    },
+    /// Ask the interactive dashboard which of `units` to restart. The frontend
+    /// replies exactly once with the chosen subset; an empty reply declines.
+    ServiceRestartRequested {
+        id: String,
+        units: Vec<String>,
+        reply: Sender<Vec<String>>,
     },
     UiSuspendRequested {
         reason: String,
