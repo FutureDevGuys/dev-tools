@@ -115,11 +115,108 @@ struct RenameEditState {
     buffer: String,
 }
 
+/// A pending native "restart these services?" decision. Nothing is selected
+/// initially, so confirming without changes restarts nothing.
+struct ServiceReviewState {
+    task_id: String,
+    units: Vec<String>,
+    labels: Vec<String>,
+    selected: Vec<bool>,
+    cursor: usize,
+    offset: usize,
+    reply: Sender<Vec<String>>,
+    /// The unanswered prompt that already owned input when this review
+    /// arrived; the review waits until that prompt is no longer active.
+    waits_for_prompt: Option<(String, u64)>,
+}
+
+impl ServiceReviewState {
+    fn new(
+        task_id: String,
+        units: Vec<String>,
+        reply: Sender<Vec<String>>,
+        waits_for_prompt: Option<(String, u64)>,
+    ) -> Self {
+        let labels = units.iter().map(|unit| sanitize_log_line(unit)).collect();
+        let selected = vec![false; units.len()];
+        Self {
+            task_id,
+            units,
+            labels,
+            selected,
+            cursor: 0,
+            offset: 0,
+            reply,
+            waits_for_prompt,
+        }
+    }
+
+    fn selected_count(&self) -> usize {
+        self.selected.iter().filter(|selected| **selected).count()
+    }
+
+    fn move_cursor(&mut self, delta: isize, list_rows: usize) {
+        let last = self.units.len().saturating_sub(1);
+        self.cursor = self.cursor.saturating_add_signed(delta).min(last);
+        self.ensure_cursor_visible(list_rows);
+    }
+
+    fn set_cursor(&mut self, index: usize, list_rows: usize) {
+        self.cursor = index.min(self.units.len().saturating_sub(1));
+        self.ensure_cursor_visible(list_rows);
+    }
+
+    fn ensure_cursor_visible(&mut self, list_rows: usize) {
+        self.offset = service_review_offset(self.offset, self.cursor, self.units.len(), list_rows);
+    }
+
+    fn toggle(&mut self, index: usize) {
+        if let Some(selected) = self.selected.get_mut(index) {
+            *selected = !*selected;
+        }
+    }
+
+    fn set_all(&mut self, value: bool) {
+        self.selected
+            .iter_mut()
+            .for_each(|selected| *selected = value);
+    }
+
+    /// Consume the review and send its single reply. A closed backend receiver
+    /// means that request was already abandoned, so the send result is moot.
+    fn resolve(self, confirm: bool) {
+        let chosen = if confirm {
+            self.units
+                .into_iter()
+                .zip(self.selected)
+                .filter_map(|(unit, selected)| selected.then_some(unit))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let _ = self.reply.send(chosen);
+    }
+}
+
+/// Scroll offset that keeps `cursor` inside a `rows`-tall window of `len` rows.
+fn service_review_offset(offset: usize, cursor: usize, len: usize, rows: usize) -> usize {
+    let rows = rows.max(1);
+    let max_offset = len.saturating_sub(rows);
+    let mut offset = offset.min(max_offset);
+    if cursor < offset {
+        offset = cursor;
+    } else if cursor >= offset + rows {
+        offset = cursor + 1 - rows;
+    }
+    offset.min(max_offset)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ModalOwner {
     Help,
     Rename,
     Search,
+    ServiceReview,
     Prompt(String, u64),
     None,
 }
@@ -174,7 +271,14 @@ struct Model {
     run_had_failures: bool,
     cancel_requested: bool,
     task_cancel_requested: bool,
+    /// The user asked to leave; the dashboard closes once the run completes.
+    quit_requested: bool,
     restart_review: Option<RestartReview>,
+    service_review: Option<ServiceReviewState>,
+    /// Replies of reviews hidden by cancellation, held unanswered so the
+    /// worker sees cancellation instead of a skip. Dropped when their task
+    /// ends or the run completes.
+    parked_service_replies: Vec<(String, Sender<Vec<String>>)>,
     task_order: Vec<String>,
     tasks: BTreeMap<String, TaskRow>,
     pending_task_logs: BTreeMap<String, PendingTaskLogs>,
@@ -237,7 +341,10 @@ impl Model {
             run_had_failures: false,
             cancel_requested: false,
             task_cancel_requested: false,
+            quit_requested: false,
             restart_review: None,
+            service_review: None,
+            parked_service_replies: Vec::new(),
             task_order: Vec::new(),
             tasks: BTreeMap::new(),
             pending_task_logs: BTreeMap::new(),
@@ -435,6 +542,68 @@ impl Model {
             task.presentation = None;
             task.detail = detail.map(|d| sanitize_log_line(&d));
         }
+        if task_state_is_terminal(state) {
+            if self
+                .service_review
+                .as_ref()
+                .is_some_and(|review| review.task_id == id)
+            {
+                self.dismiss_service_review();
+            }
+            self.parked_service_replies
+                .retain(|(task_id, _)| task_id.as_str() != id);
+        }
+    }
+
+    /// Show a restart decision, or decline at once when no answer could still
+    /// be acted on. A newer request supersedes (and declines) an older one.
+    /// During cancellation the request is parked unanswered instead.
+    fn open_service_review(
+        &mut self,
+        task_id: String,
+        units: Vec<String>,
+        reply: Sender<Vec<String>>,
+    ) {
+        self.dismiss_service_review();
+        let task_finished = self
+            .tasks
+            .get(&task_id)
+            .is_some_and(|task| task_state_is_terminal(task.state));
+        if units.is_empty() || self.run_complete.is_some() || task_finished {
+            let _ = reply.send(Vec::new());
+            return;
+        }
+        if self.cancel_requested {
+            self.parked_service_replies.push((task_id, reply));
+            return;
+        }
+        let waits_for_prompt =
+            latest_prompt_generation(self).filter(|_| !self.prompt_is_submitted());
+        self.service_review = Some(ServiceReviewState::new(
+            task_id,
+            units,
+            reply,
+            waits_for_prompt,
+        ));
+    }
+
+    /// Hide the review without answering it: an empty reply would read as a
+    /// skip before the worker observes cancellation (it polls for that).
+    fn park_service_review(&mut self) {
+        if let Some(review) = self.service_review.take() {
+            self.parked_service_replies
+                .push((review.task_id, review.reply));
+        }
+    }
+
+    fn resolve_service_review(&mut self, confirm: bool) {
+        if let Some(review) = self.service_review.take() {
+            review.resolve(confirm);
+        }
+    }
+
+    fn dismiss_service_review(&mut self) {
+        self.resolve_service_review(false);
     }
 
     fn set_task_input_state(&mut self, id: &str, enabled: bool) {
@@ -494,10 +663,20 @@ impl Model {
             ModalOwner::Rename
         } else if self.search_edit.is_some() {
             ModalOwner::Search
-        } else if let Some((id, generation)) = latest_prompt_generation(self) {
-            ModalOwner::Prompt(id, generation)
         } else {
-            ModalOwner::None
+            // Whichever of the review and an unanswered prompt arrived first
+            // keeps input until it is no longer active.
+            let prompt = latest_prompt_generation(self);
+            let review_waits = self.service_review.as_ref().is_some_and(|review| {
+                review.waits_for_prompt.is_some()
+                    && review.waits_for_prompt == prompt
+                    && !self.prompt_is_submitted()
+            });
+            match prompt {
+                _ if self.service_review.is_some() && !review_waits => ModalOwner::ServiceReview,
+                Some((id, generation)) => ModalOwner::Prompt(id, generation),
+                None => ModalOwner::None,
+            }
         }
     }
 
@@ -694,83 +873,15 @@ pub fn run_dashboard(
             while processed < max_events_per_frame {
                 let Ok(ev) = rx.try_recv() else { break };
                 processed += 1;
+                let ev = match apply_dashboard_event(&mut model, ev, restart_idle_timeout) {
+                    EventDisposition::Continue => continue,
+                    EventDisposition::Exit => {
+                        done = true;
+                        break;
+                    }
+                    EventDisposition::Terminal(ev) => ev,
+                };
                 match ev {
-                    DashboardEvent::RunIdentity {
-                        run_id,
-                        display_name,
-                    } => model.set_run_identity(run_id, display_name),
-                    DashboardEvent::RunRenamed { display_name } => {
-                        model.set_display_name(display_name);
-                    }
-                    DashboardEvent::TaskRegistered {
-                        id,
-                        label,
-                        category,
-                        depends_on,
-                        accepts_input,
-                    } => model.register_task_with_category(
-                        id,
-                        label,
-                        category,
-                        depends_on,
-                        accepts_input,
-                    ),
-                    DashboardEvent::TaskInputStateChanged { id, enabled } => {
-                        model.set_task_input_state(&id, enabled);
-                    }
-                    DashboardEvent::PromptRequested {
-                        id,
-                        generation,
-                        prompt,
-                    } => model.set_prompt_request(id, generation, prompt),
-                    DashboardEvent::PromptCancelled {
-                        id,
-                        generation,
-                        reason: _,
-                    } => model.cancel_prompt_request(&id, generation),
-                    DashboardEvent::TaskStateChanged {
-                        id,
-                        state,
-                        detail,
-                        presentation,
-                    } => {
-                        model.set_task_state(&id, state, detail);
-                        if let Some(task) = model.tasks.get_mut(&id) {
-                            task.presentation = presentation;
-                        }
-                    }
-                    DashboardEvent::LogLine(rec) => model.push_task_log(rec),
-                    DashboardEvent::DisplayLogsOmitted { task_id, count } => {
-                        model.record_display_omission(&task_id, count);
-                    }
-                    DashboardEvent::RunComplete {
-                        success,
-                        canceled,
-                        had_failures,
-                        completed_at,
-                    } => {
-                        let first_completion = model.run_complete.is_none();
-                        apply_run_complete_event(
-                            &mut model,
-                            success,
-                            canceled,
-                            had_failures,
-                            completed_at,
-                        );
-                        if first_completion {
-                            if let Some(timeout) = restart_idle_timeout {
-                                if canceled || model.cancel_requested || model.task_cancel_requested
-                                {
-                                    done = true;
-                                } else {
-                                    model.restart_review = Some(RestartReview {
-                                        timeout,
-                                        last_activity: Instant::now(),
-                                    });
-                                }
-                            }
-                        }
-                    }
                     DashboardEvent::UiSuspendRequested { reason, ack } => {
                         if !suspended {
                             if let Some(mut t) = terminal.take() {
@@ -798,22 +909,17 @@ pub fn run_dashboard(
                             let _ = ack.send(());
                         }
                     }
-                    DashboardEvent::UiDone => done = true,
+                    _ => {} // INVARIANT: apply_dashboard_event returns only terminal-mode events.
                 }
             }
 
-            if restart_idle_timeout.is_some()
-                && model.run_complete.is_some()
-                && crate::util::cancel::is_cancel_requested()
-            {
-                done = true;
-            }
-            if !suspended
-                && model
-                    .restart_review
-                    .as_ref()
-                    .is_some_and(|review| review.remaining(Instant::now()).is_zero())
-            {
+            if reconcile_frame(
+                &mut model,
+                restart_idle_timeout,
+                crate::util::cancel::is_cancel_requested(),
+                suspended,
+                Instant::now(),
+            ) {
                 done = true;
             }
             normalize_active_pane(&mut model);
@@ -848,6 +954,8 @@ pub fn run_dashboard(
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
+        // Never leave the backend waiting on a panel that is no longer shown.
+        model.dismiss_service_review();
         Ok(())
     })();
 
@@ -861,6 +969,127 @@ pub fn run_dashboard(
         (Ok(_), Err(e)) => Err(e),
         (Ok(_), Ok(_)) => Ok(()),
     }
+}
+
+enum EventDisposition {
+    Continue,
+    Exit,
+    /// Suspend/resume handoffs need the terminal, which the event loop owns.
+    Terminal(DashboardEvent),
+}
+
+fn apply_dashboard_event(
+    model: &mut Model,
+    event: DashboardEvent,
+    restart_idle_timeout: Option<Duration>,
+) -> EventDisposition {
+    match event {
+        DashboardEvent::RunIdentity {
+            run_id,
+            display_name,
+        } => model.set_run_identity(run_id, display_name),
+        DashboardEvent::RunRenamed { display_name } => model.set_display_name(display_name),
+        DashboardEvent::TaskRegistered {
+            id,
+            label,
+            category,
+            depends_on,
+            accepts_input,
+        } => model.register_task_with_category(id, label, category, depends_on, accepts_input),
+        DashboardEvent::TaskInputStateChanged { id, enabled } => {
+            model.set_task_input_state(&id, enabled);
+        }
+        DashboardEvent::PromptRequested {
+            id,
+            generation,
+            prompt,
+        } => model.set_prompt_request(id, generation, prompt),
+        DashboardEvent::PromptCancelled {
+            id,
+            generation,
+            reason: _,
+        } => model.cancel_prompt_request(&id, generation),
+        DashboardEvent::TaskStateChanged {
+            id,
+            state,
+            detail,
+            presentation,
+        } => {
+            model.set_task_state(&id, state, detail);
+            if let Some(task) = model.tasks.get_mut(&id) {
+                task.presentation = presentation;
+            }
+        }
+        DashboardEvent::LogLine(rec) => model.push_task_log(rec),
+        DashboardEvent::DisplayLogsOmitted { task_id, count } => {
+            model.record_display_omission(&task_id, count);
+        }
+        DashboardEvent::ServiceRestartRequested { id, units, reply } => {
+            model.open_service_review(id, units, reply);
+        }
+        DashboardEvent::RunComplete {
+            success,
+            canceled,
+            had_failures,
+            completed_at,
+        } => {
+            let first_completion = model.run_complete.is_none();
+            apply_run_complete_event(model, success, canceled, had_failures, completed_at);
+            model.dismiss_service_review();
+            model.parked_service_replies.clear();
+            // A quit the user already asked for wins over completion review,
+            // with or without a restart countdown.
+            if model.quit_requested {
+                return EventDisposition::Exit;
+            }
+            if first_completion {
+                if let Some(timeout) = restart_idle_timeout {
+                    if canceled || model.cancel_requested || model.task_cancel_requested {
+                        return EventDisposition::Exit;
+                    }
+                    model.restart_review = Some(RestartReview {
+                        timeout,
+                        last_activity: Instant::now(),
+                    });
+                }
+            }
+        }
+        DashboardEvent::UiDone => return EventDisposition::Exit,
+        event @ (DashboardEvent::UiSuspendRequested { .. }
+        | DashboardEvent::UiResumeRequested { .. }) => return EventDisposition::Terminal(event),
+    }
+    EventDisposition::Continue
+}
+
+/// Per-frame checks that do not come from a single event. Returns whether the
+/// dashboard should close.
+fn reconcile_frame(
+    model: &mut Model,
+    restart_idle_timeout: Option<Duration>,
+    global_cancel: bool,
+    suspended: bool,
+    now: Instant,
+) -> bool {
+    // Cancellation from any source makes a pending restart choice moot; the
+    // worker observes it, so the panel hides without answering.
+    if global_cancel || model.cancel_requested {
+        model.park_service_review();
+    }
+    if restart_idle_timeout.is_some() && model.run_complete.is_some() && global_cancel {
+        return true;
+    }
+    !suspended
+        && model
+            .restart_review
+            .as_ref()
+            .is_some_and(|review| review.remaining(now).is_zero())
+}
+
+fn task_state_is_terminal(state: TaskState) -> bool {
+    matches!(
+        state,
+        TaskState::Completed | TaskState::Failed | TaskState::Canceled | TaskState::Skipped
+    )
 }
 
 fn drain_terminal_input(
@@ -985,13 +1214,18 @@ fn handle_key_event(
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
     {
-        if (model.run_complete.is_none() || model.restart_review.is_some())
-            && !model.cancel_requested
-        {
-            let _ = control_tx.send(UiControlEvent::CancelAll);
-            model.cancel_requested = true;
+        model.park_service_review();
+        if model.restart_review.is_some() {
+            if !model.cancel_requested {
+                let _ = control_tx.send(UiControlEvent::CancelAll);
+                model.cancel_requested = true;
+            }
+            return true;
         }
-        return model.restart_review.is_some();
+        if model.run_complete.is_some() {
+            return true;
+        }
+        return request_cancel_and_quit(model, control_tx);
     }
     if key
         .modifiers
@@ -1006,6 +1240,11 @@ fn handle_key_event(
         }
         ModalOwner::Rename => return handle_rename_edit_input(model, key.code, control_tx),
         ModalOwner::Search => return handle_search_edit_input(model, key.code, layout),
+        ModalOwner::ServiceReview => {
+            if handle_service_review_input(model, key.code, layout.root) {
+                return false;
+            }
+        }
         ModalOwner::Prompt(_, _) => {
             if handle_prompt_overlay_input(model, key, layout, control_tx) {
                 return false;
@@ -1062,12 +1301,10 @@ fn handle_key_event(
         }
         KeyCode::Char('q') | KeyCode::Char('Q') => {
             if quit_behavior == DashboardQuitBehavior::CancelAll && model.run_complete.is_none() {
-                if !model.cancel_requested {
-                    let _ = control_tx.send(UiControlEvent::CancelAll);
-                    model.cancel_requested = true;
-                }
-                return false;
+                model.park_service_review();
+                return request_cancel_and_quit(model, control_tx);
             }
+            model.dismiss_service_review();
             return true;
         }
         KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
@@ -1195,7 +1432,11 @@ fn handle_key_event(
         }
         KeyCode::Char('K') => {
             if model.run_complete.is_none() {
-                let _ = control_tx.send(UiControlEvent::CancelAll);
+                model.park_service_review();
+                if !model.cancel_requested {
+                    let _ = control_tx.send(UiControlEvent::CancelAll);
+                    model.cancel_requested = true;
+                }
             }
         }
         _ => {}
@@ -1212,6 +1453,79 @@ fn clamp_active_log_scroll(model: &mut Model, layout: &LayoutRects) {
             model.global_log_from_bottom = model.global_log_from_bottom.min(limit)
         }
         ActivePane::Tasks => {}
+    }
+}
+
+/// The first request cancels every task and closes the dashboard once the run
+/// completes. Repeating it while that cancellation is pending leaves at once;
+/// the cancellation itself continues without the dashboard.
+fn request_cancel_and_quit(model: &mut Model, control_tx: &Sender<UiControlEvent>) -> bool {
+    if model.quit_requested {
+        return true;
+    }
+    if !model.cancel_requested {
+        let _ = control_tx.send(UiControlEvent::CancelAll);
+        model.cancel_requested = true;
+    }
+    model.quit_requested = true;
+    false
+}
+
+/// Returns whether the panel consumed the key. q/Q/K continue to their global
+/// meaning, which hides the review unanswered when it cancels the run and
+/// declines it otherwise; `?` and `m` stay usable so help and full logs can
+/// inform the decision.
+fn handle_service_review_input(model: &mut Model, code: KeyCode, root: Rect) -> bool {
+    let list_rows = service_review_geometry(root).list.height as usize;
+    let page = list_rows.max(1) as isize;
+    let Some(review) = model.service_review.as_mut() else {
+        return false;
+    };
+    match code {
+        KeyCode::Up | KeyCode::Char('k') => review.move_cursor(-1, list_rows),
+        KeyCode::Down | KeyCode::Char('j') => review.move_cursor(1, list_rows),
+        KeyCode::PageUp => review.move_cursor(-page, list_rows),
+        KeyCode::PageDown => review.move_cursor(page, list_rows),
+        KeyCode::Home | KeyCode::Char('g') => review.set_cursor(0, list_rows),
+        KeyCode::End | KeyCode::Char('G') => review.set_cursor(usize::MAX, list_rows),
+        KeyCode::Char(' ' | 'x' | 'X') => {
+            let cursor = review.cursor;
+            review.toggle(cursor);
+        }
+        KeyCode::Char('a' | 'A') => review.set_all(true),
+        KeyCode::Char('n' | 'N') => review.set_all(false),
+        KeyCode::Enter => model.resolve_service_review(true),
+        KeyCode::Esc | KeyCode::Char('s' | 'S') => model.dismiss_service_review(),
+        KeyCode::Char('q' | 'Q' | 'K' | '?' | 'm' | 'M') => return false,
+        _ => {}
+    }
+    true
+}
+
+fn handle_service_review_mouse(model: &mut Model, mouse: MouseEvent, root: Rect) {
+    let geometry = service_review_geometry(root);
+    if !rect_contains(geometry.area, mouse.column, mouse.row) {
+        return;
+    }
+    let list_rows = geometry.list.height as usize;
+    let Some(review) = model.service_review.as_mut() else {
+        return;
+    };
+    match mouse.kind {
+        MouseEventKind::ScrollUp => review.move_cursor(-1, list_rows),
+        MouseEventKind::ScrollDown => review.move_cursor(1, list_rows),
+        MouseEventKind::Down(MouseButton::Left)
+            if rect_contains(geometry.list, mouse.column, mouse.row) =>
+        {
+            let offset =
+                service_review_offset(review.offset, review.cursor, review.units.len(), list_rows);
+            let index = offset + usize::from(mouse.row - geometry.list.y);
+            if index < review.units.len() {
+                review.set_cursor(index, list_rows);
+                review.toggle(index);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1473,6 +1787,10 @@ fn handle_mouse_event(model: &mut Model, mouse: MouseEvent, layout: &LayoutRects
             return;
         }
         ModalOwner::Rename | ModalOwner::Search => return,
+        ModalOwner::ServiceReview => {
+            handle_service_review_mouse(model, mouse, layout.root);
+            return;
+        }
         ModalOwner::Prompt(_, _) => {}
         ModalOwner::None => {}
     }
@@ -1917,6 +2235,7 @@ fn inner_rect(rect: Rect) -> Rect {
 
 fn run_completion_style(model: &Model) -> (&'static str, Color) {
     match model.run_complete {
+        None if model.cancel_requested => (" cancelling ", Color::Yellow),
         None => (" running ", Color::Yellow),
         Some(_) if model.run_had_failures => (" failed ", Color::LightRed),
         Some(_) if model.run_canceled => (" canceled ", Color::Yellow),
@@ -2003,6 +2322,12 @@ fn draw_dashboard(frame: &mut ratatui::Frame<'_>, model: &Model, layout: &Layout
     ))
     .block(Block::default().borders(Borders::ALL));
     frame.render_widget(footer, layout.footer);
+
+    if let (ModalOwner::ServiceReview, Some(review)) =
+        (model.modal_owner(), model.service_review.as_ref())
+    {
+        draw_service_review(frame, layout.root, review);
+    }
 
     if let (ModalOwner::Prompt(_, _), Some((task_id, prompt))) =
         (model.modal_owner(), find_latest_prompt(model))
@@ -2221,6 +2546,8 @@ fn render_footer_lines(model: &Model, width: usize) -> Vec<Line<'static>> {
                 "close dashboard"
             },
         ));
+    } else if model.quit_requested {
+        hints.push(("q", "leave now"));
     } else {
         hints.extend([("k/K", "kill one/all"), ("q", "exit")]);
     }
@@ -2264,6 +2591,12 @@ fn render_footer_lines(model: &Model, width: usize) -> Vec<Line<'static>> {
         }
     }
 
+    if model.quit_requested && model.run_complete.is_none() {
+        lines.push(Line::from(Span::styled(
+            "Cancelling all tasks; the dashboard closes when they stop | q/Ctrl+C: leave now",
+            Style::default().fg(Color::Yellow),
+        )));
+    }
     if let Some(review) = &model.restart_review {
         let remaining = review.remaining(Instant::now());
         let seconds = remaining
@@ -4548,12 +4881,27 @@ fn render_help_lines() -> Vec<Line<'static>> {
         Line::from(""),
         help_section("Actions"),
         help_entry(&["k"], "cancel the selected task"),
-        help_entry(&["K", "Ctrl+C"], "cancel all tasks"),
+        help_entry(&["K"], "cancel all tasks and keep watching"),
+        help_entry(
+            &["Ctrl+C"],
+            "cancel all tasks and close when they stop; again to leave now",
+        ),
         help_entry(
             &["Enter"],
             "on an input prompt, start stdin editor; Shift+Enter inserts newline",
         ),
-        help_entry(&["q", "Q"], "close the dashboard"),
+        help_entry(
+            &["q", "Q"],
+            "close the dashboard (while running: cancel all first; again to leave now)",
+        ),
+        Line::from(""),
+        help_section("Service Restart Review"),
+        help_entry(&["Up", "Down", "j", "k"], "move through services"),
+        help_entry(&["Space", "x"], "toggle the service under the cursor"),
+        help_entry(&["a", "n"], "select all or none (none is the default)"),
+        help_entry(&["Enter"], "restart the selected services (none: continue)"),
+        help_entry(&["s", "Esc"], "skip without restarting anything"),
+        help_entry(&["q", "Ctrl+C"], "skip restarts and cancel"),
         Line::from(""),
         help_section("Mouse"),
         help_entry(&["Click"], "select task and focus pane"),
@@ -4684,6 +5032,141 @@ fn draw_prompt_overlay(
                 .border_style(Style::default().fg(Color::Yellow)),
         );
     frame.render_widget(widget, area);
+}
+
+const SERVICE_REVIEW_HINTS: &[(&str, &str)] = &[
+    ("↑/↓ j/k", "move"),
+    ("Space/x", "toggle"),
+    ("a/n", "all/none"),
+    ("PgUp/PgDn", "page"),
+    ("Enter", "confirm"),
+    ("s/Esc", "skip (restart none)"),
+    ("q", "cancel all"),
+];
+
+/// Rows above the service list: summary, reasons, selection status, and the
+/// "more above" indicator. One more row below holds "more below".
+const SERVICE_REVIEW_HEADER_ROWS: u16 = 4;
+
+struct ServiceReviewGeometry {
+    area: Rect,
+    inner: Rect,
+    list: Rect,
+}
+
+// Input and drawing share this so scrolling, paging and clicks always address
+// the rows that are actually on screen.
+fn service_review_geometry(root: Rect) -> ServiceReviewGeometry {
+    let area = centered_rect(72, 70, root);
+    let inner = inner_rect(area);
+    let hint_rows = pack_shortcut_hints(SERVICE_REVIEW_HINTS, inner.width as usize).len() as u16;
+    let header = SERVICE_REVIEW_HEADER_ROWS.min(inner.height);
+    let room = inner.height - header;
+    let list_height = room.saturating_sub(1 + hint_rows).max(1).min(room);
+    let list = Rect::new(inner.x, inner.y + header, inner.width, list_height);
+    ServiceReviewGeometry { area, inner, list }
+}
+
+fn service_review_lines(
+    review: &ServiceReviewState,
+    width: usize,
+    rows: usize,
+) -> Vec<Line<'static>> {
+    let total = review.units.len();
+    let offset = service_review_offset(review.offset, review.cursor, total, rows);
+    let end = (offset + rows).min(total);
+    let selected = review.selected_count();
+    let mut lines = vec![
+        Line::from(Span::styled(
+            fit_display_width(
+                &format!("{total} service(s) need a restart. Nothing restarts unless selected."),
+                width,
+            ),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            fit_display_width(
+                "Reasons: updated files in use, or a missing system bus registration.",
+                width,
+            ),
+            Style::default().fg(Color::Gray),
+        )),
+        Line::from(if selected == 0 {
+            Span::styled(
+                fit_display_width(
+                    &format!("Selected 0 of {total}: Enter continues without restarting"),
+                    width,
+                ),
+                Style::default().fg(Color::Gray),
+            )
+        } else {
+            Span::styled(
+                fit_display_width(
+                    &format!(
+                        "Selected {selected} of {total}: Enter restarts the selected services"
+                    ),
+                    width,
+                ),
+                Style::default().fg(Color::LightGreen),
+            )
+        }),
+        more_rows_line(offset, "↑", width),
+    ];
+    for index in offset..end {
+        let checked = review.selected[index];
+        let pointer = if index == review.cursor { "›" } else { " " };
+        let mark = if checked { "[x]" } else { "[ ]" };
+        let mut style = if checked {
+            Style::default().fg(Color::LightGreen)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        if index == review.cursor {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        lines.push(Line::from(Span::styled(
+            fit_display_width(&format!("{pointer} {mark} {}", review.labels[index]), width),
+            style,
+        )));
+    }
+    lines.extend((end - offset..rows).map(|_| Line::from("")));
+    lines.push(more_rows_line(total - end, "↓", width));
+    lines.extend(pack_shortcut_hints(SERVICE_REVIEW_HINTS, width));
+    lines
+}
+
+fn more_rows_line(count: usize, arrow: &str, width: usize) -> Line<'static> {
+    if count == 0 {
+        return Line::from("");
+    }
+    Line::from(Span::styled(
+        fit_display_width(&format!("{arrow} {count} more"), width),
+        Style::default().fg(Color::DarkGray),
+    ))
+}
+
+fn draw_service_review(frame: &mut ratatui::Frame<'_>, root: Rect, review: &ServiceReviewState) {
+    let geometry = service_review_geometry(root);
+    frame.render_widget(Clear, geometry.area);
+    let lines = service_review_lines(
+        review,
+        geometry.inner.width as usize,
+        geometry.list.height as usize,
+    );
+    let widget = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(Span::styled(
+                format!("Restart services? ({})", sanitize_log_line(&review.task_id)),
+                Style::default()
+                    .fg(Color::LightYellow)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .border_style(Style::default().fg(Color::LightYellow)),
+    );
+    frame.render_widget(widget, geometry.area);
 }
 
 fn draw_rename_overlay(frame: &mut ratatui::Frame<'_>, root: Rect, edit: &RenameEditState) {
@@ -4979,3 +5462,7 @@ mod tests;
 #[cfg(test)]
 #[path = "../tests/ui_viewport.rs"]
 mod viewport_tests;
+
+#[cfg(test)]
+#[path = "../tests/ui_service_review.rs"]
+mod service_review_tests;

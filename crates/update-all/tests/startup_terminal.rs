@@ -62,6 +62,7 @@ fn completed_artifact(root: &std::path::Path) -> Option<std::path::PathBuf> {
 }
 
 fn journey(ui: &str, engine: &str, outcome: &str) {
+    let service = outcome.starts_with("service-");
     let direct = outcome == "direct";
     let blocked_output = outcome == "blocked-output";
     let nested = outcome == "nested";
@@ -197,6 +198,39 @@ policy_key="tool_update"
     }
     fs::write(catalog.join("terminal.toml"), tasks).unwrap();
 
+    if service {
+        if outcome == "service-running-quit" {
+            fs::write(root.path().join("slow-scan"), "").unwrap();
+        }
+        executable(&bin.join("yay"), "#!/bin/sh\nexit 0\n");
+        executable(
+            &bin.join("checkservices"),
+            r#"#!/bin/sh
+[ "$*" = "-L -F -P -R" ] || exit 9
+if [ -f "$FIXTURE_ROOT/slow-scan" ]; then
+    echo $$ > "$FIXTURE_ROOT/scanning"
+    exec /usr/bin/sleep 60
+fi
+printf "%s\n" "Found: 3" "'first.service'" "'second.service'" "'sddm.service'" "Found: 0"
+if [ "$FIXTURE_OUTCOME" = service-bad-scan ]; then echo 'Failed to connect to bus' >&2; fi
+"#,
+        );
+        executable(
+            &bin.join("systemctl"),
+            r#"#!/bin/sh
+printf '%s\n' "$@" >> "$FIXTURE_ROOT/restarted"
+if [ "$FIXTURE_OUTCOME" = service-failed ]; then exit 1; fi
+"#,
+        );
+        fs::write(
+            config.join("config.toml"),
+            format!(
+                "[install]\nauto_update=false\n[ui]\npersist_until_exit={}\n",
+                matches!(outcome, "service-quit" | "service-running-quit")
+            ),
+        )
+        .unwrap();
+    }
     let (mut master, slave) = unsafe {
         let (mut master, mut slave) = (-1, -1);
         let size = libc::winsize {
@@ -238,7 +272,9 @@ policy_key="tool_update"
             "--jobs",
             "2",
             "--only",
-            if count == 2 {
+            if service {
+                "builtin/yay,builtin/arch-update-services"
+            } else if count == 2 {
                 "local/probe-0,local/probe-1"
             } else {
                 "local/probe-0"
@@ -287,6 +323,19 @@ policy_key="tool_update"
             master.write_all(b"\x1b[1;1R").unwrap();
             cursor_queries += 1;
         }
+        if service
+            && !cancelled
+            && (output.contains("Restart services?") || root.path().join("scanning").exists())
+        {
+            let keys: &[u8] = match outcome {
+                "service-quit" | "service-running-quit" => b"q",
+                "service-skip" => b"s",
+                "service-plain" => b"1 9\n2\n",
+                _ => b"j \r",
+            };
+            master.write_all(keys).unwrap();
+            cancelled = true;
+        }
         let prompts = output.matches("Native question? ").count();
         while questions < prompts && questions < count {
             master.write_all(b"yes\n").unwrap();
@@ -314,8 +363,8 @@ policy_key="tool_update"
         thread::sleep(Duration::from_millis(5));
     };
     let expected_exit = match outcome {
-        "success" | "direct" | "nested" => 0,
-        "cancel" => 3,
+        "success" | "direct" | "nested" | "service-restart" | "service-skip" | "service-plain" => 0,
+        "cancel" | "service-quit" | "service-running-quit" => 3,
         _ => 1,
     };
     assert_eq!(
@@ -336,6 +385,65 @@ policy_key="tool_update"
     let run = fs::read_dir(runs).unwrap().next().unwrap().unwrap().path();
     let artifact: serde_json::Value =
         serde_json::from_slice(&fs::read(run.join("run.json")).unwrap()).unwrap();
+    if service {
+        if outcome == "service-bad-scan" {
+            assert!(!cancelled && !root.path().join("restarted").exists());
+            assert!(artifact
+                .to_string()
+                .contains("checkservices reported a diagnostic"));
+            return;
+        }
+        assert!(cancelled, "service test never sent input: {output}");
+        if outcome == "service-running-quit" {
+            let pid = fs::read_to_string(root.path().join("scanning")).unwrap();
+            assert!(!std::path::Path::new("/proc").join(pid.trim()).exists());
+        }
+        let events = fs::read_to_string(run.join("events.jsonl")).unwrap();
+        assert!(!events.contains("frontend_suspended"));
+        assert!(!events.contains("arch-update -s"));
+        let effects = root.path().join("restarted");
+        if matches!(
+            outcome,
+            "service-restart" | "service-plain" | "service-failed"
+        ) {
+            let section = artifact["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|task| task["report_sections"].as_array())
+                .flatten()
+                .find(|section| section["key"] == "arch_update_services")
+                .unwrap();
+            let rows = &section["rows"];
+            assert_eq!(rows[0]["status"], "skipped");
+            assert_eq!(rows[2]["name"], "second.service");
+            assert_eq!(
+                rows[2]["status"],
+                if outcome == "service-failed" {
+                    "failed"
+                } else {
+                    "refreshed"
+                }
+            );
+            assert_eq!(rows[1]["name"], "sddm.service");
+            assert_eq!(rows[1]["status"], "skipped");
+            if ui == "plain" {
+                assert!(output.contains("Invalid selection"));
+                assert!(output.contains("restart_requests=1"));
+            }
+            assert_eq!(
+                fs::read_to_string(effects).unwrap(),
+                "try-restart\n--\nsecond.service\n"
+            );
+        } else {
+            assert!(!effects.exists());
+        }
+        if matches!(outcome, "service-quit" | "service-running-quit") {
+            assert_eq!(artifact["status"], "canceled");
+            assert_eq!(events.matches("run_cancel_requested").count(), 1);
+        }
+        return;
+    }
     for task in artifact["tasks"].as_array().unwrap() {
         let expected = match outcome {
             "success" | "direct" | "nested" => "completed",
@@ -428,4 +536,19 @@ fn redirected_caller_stdout_does_not_block_native_task_timeout_or_artifact() {
 #[test]
 fn custom_nested_sudo_reuses_startup_terminal_without_direct_parent_identity() {
     journey("dashboard", "async", "nested");
+}
+
+#[test]
+fn service_review_stays_in_dashboard_and_a_single_quit_settles() {
+    for outcome in [
+        "service-restart",
+        "service-bad-scan",
+        "service-failed",
+        "service-skip",
+        "service-quit",
+        "service-running-quit",
+    ] {
+        journey("dashboard", "async", outcome);
+    }
+    journey("plain", "async", "service-plain");
 }

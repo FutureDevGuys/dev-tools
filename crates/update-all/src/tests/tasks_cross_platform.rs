@@ -4765,7 +4765,9 @@ fn build_task_specs_runs_arch_update_services_last_after_yay() {
 
     let temp = TempDir::new().unwrap();
     write_executable(&temp.path().join("yay"), "#!/bin/sh\nexit 0\n");
-    write_executable(&temp.path().join("arch-update"), "#!/bin/sh\nexit 0\n");
+    for program in ["checkservices", "systemctl"] {
+        write_executable(&temp.path().join(program), "#!/bin/sh\nexit 0\n");
+    }
     let original_path = std::env::var_os("PATH");
     std::env::set_var("PATH", temp.path());
     let specs = build_task_specs(&flags, &HostOs::Linux, &updater_config).expect("build specs");
@@ -4806,7 +4808,9 @@ fn build_task_specs_does_not_block_arch_update_services_on_language_tasks() {
 
     let temp = TempDir::new().unwrap();
     write_executable(&temp.path().join("yay"), "#!/bin/sh\nexit 0\n");
-    write_executable(&temp.path().join("arch-update"), "#!/bin/sh\nexit 0\n");
+    for program in ["checkservices", "systemctl"] {
+        write_executable(&temp.path().join(program), "#!/bin/sh\nexit 0\n");
+    }
     write_executable(&temp.path().join("rustup"), "#!/bin/sh\nexit 0\n");
     write_executable(
         &temp.path().join("cargo-install-update"),
@@ -4895,7 +4899,9 @@ fn build_task_specs_skips_arch_update_services_without_required_selected_yay() {
     };
 
     let temp = TempDir::new().unwrap();
-    write_executable(&temp.path().join("arch-update"), "#!/bin/sh\nexit 0\n");
+    for program in ["checkservices", "systemctl"] {
+        write_executable(&temp.path().join(program), "#!/bin/sh\nexit 0\n");
+    }
     let original_path = std::env::var_os("PATH");
     std::env::set_var("PATH", temp.path());
     let specs = build_task_specs(&flags, &HostOs::Linux, &updater_config).expect("build specs");
@@ -4933,7 +4939,9 @@ fn build_task_specs_only_system_does_not_bypass_required_selected_any() {
     };
 
     let temp = TempDir::new().unwrap();
-    write_executable(&temp.path().join("arch-update"), "#!/bin/sh\nexit 0\n");
+    for program in ["checkservices", "systemctl"] {
+        write_executable(&temp.path().join(program), "#!/bin/sh\nexit 0\n");
+    }
     let original_path = std::env::var_os("PATH");
     std::env::set_var("PATH", temp.path());
     let specs = build_task_specs(&flags, &HostOs::Linux, &updater_config).expect("build specs");
