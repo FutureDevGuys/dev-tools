@@ -11,6 +11,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+#[cfg(feature = "tui")]
+#[path = "fixtures/run_reference.rs"]
+mod run_reference;
+
 fn executable(path: &std::path::Path, source: &str) {
     fs::write(path, source).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -49,6 +53,67 @@ impl Drop for SessionChild {
     }
 }
 
+fn spawn_terminal(
+    mut command: Command,
+    rows: u16,
+    cols: u16,
+    blocked_output: bool,
+) -> (File, SessionChild) {
+    let (master, slave) = unsafe {
+        let (mut master, mut slave) = (-1, -1);
+        let size = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: openpty initializes both fresh descriptors and borrows size.
+        assert_eq!(
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &size
+            ),
+            0
+        );
+        (File::from_raw_fd(master), File::from_raw_fd(slave))
+    };
+    let slave_fd = slave.as_raw_fd();
+    command
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(if blocked_output {
+            Stdio::piped()
+        } else {
+            Stdio::from(slave.try_clone().unwrap())
+        })
+        .stderr(Stdio::from(slave));
+    // SAFETY: the child creates a session and claims only the fixture's PTY.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0 || libc::ioctl(slave_fd, libc::TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let process = command.spawn().unwrap();
+    let child = SessionChild {
+        session: process.id(),
+        process,
+    };
+    // SAFETY: the fixture still holds the master file descriptor.
+    unsafe {
+        let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
+        assert_eq!(
+            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK),
+            0
+        );
+    }
+    (master, child)
+}
+
 fn completed_artifact(root: &std::path::Path) -> Option<std::path::PathBuf> {
     let runs = fs::read_dir(root.join("state/update-all/runs")).ok()?;
     runs.flatten()
@@ -62,11 +127,29 @@ fn completed_artifact(root: &std::path::Path) -> Option<std::path::PathBuf> {
 }
 
 fn journey(ui: &str, engine: &str, outcome: &str) {
-    let service = outcome.starts_with("service-");
+    journey_with_arch(ui, engine, outcome, None);
+}
+
+fn journey_with_arch(ui: &str, engine: &str, outcome: &str, provider: Option<&std::path::Path>) {
+    let root = TempDir::new().unwrap();
+    run_journey(&root, ui, engine, outcome, provider);
+    if outcome == "service-confirmed" {
+        run_journey(&root, ui, engine, "service-clean-rerun", provider);
+    }
+}
+
+fn run_journey(
+    root: &TempDir,
+    ui: &str,
+    engine: &str,
+    outcome: &str,
+    provider: Option<&std::path::Path>,
+) {
+    let previous = completed_artifact(root.path());
+    let service = provider.is_some();
     let direct = outcome == "direct";
     let blocked_output = outcome == "blocked-output";
     let nested = outcome == "nested";
-    let root = TempDir::new().unwrap();
     let bin = root.path().join("bin");
     let config = root.path().join("config/update-all");
     let catalog = config.join("catalog.d/local");
@@ -198,30 +281,19 @@ policy_key="tool_update"
     }
     fs::write(catalog.join("terminal.toml"), tasks).unwrap();
 
-    if service {
-        if outcome == "service-running-quit" {
-            fs::write(root.path().join("slow-scan"), "").unwrap();
+    let lock = root.path().join("database with spaces/db.lck");
+    if let Some(provider) = provider {
+        if previous.is_none() {
+            for name in ["yay", "checkservices", "systemctl"] {
+                fs::hard_link(provider, bin.join(name)).unwrap();
+            }
         }
-        executable(&bin.join("yay"), "#!/bin/sh\nexit 0\n");
-        executable(
-            &bin.join("checkservices"),
-            r#"#!/bin/sh
-[ "$*" = "-L -F -P -R" ] || exit 9
-if [ -f "$FIXTURE_ROOT/slow-scan" ]; then
-    echo $$ > "$FIXTURE_ROOT/scanning"
-    exec /usr/bin/sleep 60
-fi
-printf "%s\n" "Found: 3" "'first.service'" "'second.service'" "'sddm.service'" "Found: 0"
-if [ "$FIXTURE_OUTCOME" = service-bad-scan ]; then echo 'Failed to connect to bus' >&2; fi
-"#,
-        );
-        executable(
-            &bin.join("systemctl"),
-            r#"#!/bin/sh
-printf '%s\n' "$@" >> "$FIXTURE_ROOT/restarted"
-if [ "$FIXTURE_OUTCOME" = service-failed ]; then exit 1; fi
-"#,
-        );
+        if outcome == "service-locked" {
+            fs::create_dir(lock.parent().unwrap()).unwrap();
+            fs::write(&lock, "owned by the package manager").unwrap();
+        } else if outcome == "service-lock-error" {
+            fs::write(lock.parent().unwrap(), "not a directory").unwrap();
+        }
         fs::write(
             config.join("config.toml"),
             format!(
@@ -231,28 +303,6 @@ if [ "$FIXTURE_OUTCOME" = service-failed ]; then exit 1; fi
         )
         .unwrap();
     }
-    let (mut master, slave) = unsafe {
-        let (mut master, mut slave) = (-1, -1);
-        let size = libc::winsize {
-            ws_row: 30,
-            ws_col: 100,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: openpty initializes both fresh descriptors and borrows size.
-        assert_eq!(
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                &size
-            ),
-            0
-        );
-        (File::from_raw_fd(master), File::from_raw_fd(slave))
-    };
-    let slave_fd = slave.as_raw_fd();
     let mut command = Command::new(env!("CARGO_BIN_EXE_update-all"));
     command
         .env_clear()
@@ -260,7 +310,15 @@ if [ "$FIXTURE_OUTCOME" = service-failed ]; then exit 1; fi
         .env("XDG_CONFIG_HOME", root.path().join("config"))
         .env("XDG_STATE_HOME", root.path().join("state"))
         .env("XDG_DATA_HOME", root.path().join("data"))
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env(
+            "PATH",
+            if service {
+                bin.display().to_string()
+            } else {
+                format!("{}:/usr/bin:/bin", bin.display())
+            },
+        )
+        .env("UPDATE_ALL_PACMAN_DB_LOCK", &lock)
         .env("TERM", "xterm-256color")
         .env("FIXTURE_ROOT", root.path())
         .env("FIXTURE_OUTCOME", outcome)
@@ -279,35 +337,9 @@ if [ "$FIXTURE_OUTCOME" = service-failed ]; then exit 1; fi
             } else {
                 "local/probe-0"
             },
-        ])
-        .stdin(Stdio::from(slave.try_clone().unwrap()))
-        .stdout(if blocked_output {
-            Stdio::piped()
-        } else {
-            Stdio::from(slave.try_clone().unwrap())
-        })
-        .stderr(Stdio::from(slave));
-    unsafe {
-        command.pre_exec(move || {
-            if libc::setsid() < 0 || libc::ioctl(slave_fd, libc::TIOCSCTTY, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let process = command.spawn().unwrap();
-    let mut child = SessionChild {
-        session: process.id(),
-        process,
-    };
-    drop(command);
-    unsafe {
-        let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
-        assert_eq!(
-            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK),
-            0
-        );
-    }
+        ]);
+    let (mut master, mut child) = spawn_terminal(command, 30, 100, blocked_output);
+    let mut screen = vt100::Parser::new(30, 100, 0);
     let started = Instant::now();
     let mut output = String::new();
     let mut stdout_drain = None;
@@ -317,6 +349,9 @@ if [ "$FIXTURE_OUTCOME" = service-failed ]; then exit 1; fi
         let mut chunk = [0; 8192];
         if let Ok(length) = master.read(&mut chunk) {
             output.push_str(&String::from_utf8_lossy(&chunk[..length]));
+            if outcome == "service-skip" {
+                screen.process(&chunk[..length]);
+            }
         }
         let queries = output.matches("\x1b[6n").count();
         while cursor_queries < queries {
@@ -325,12 +360,63 @@ if [ "$FIXTURE_OUTCOME" = service-failed ]; then exit 1; fi
         }
         if service
             && !cancelled
-            && (output.contains("Restart services?") || root.path().join("scanning").exists())
+            && ((output.contains("Restart services?")
+                && (outcome != "service-skip" || screen.screen().contents().contains("Space/x")))
+                || (outcome == "service-running-quit" && root.path().join("scanning-pid").exists()))
         {
+            if outcome == "service-skip" {
+                let view = screen.screen().contents();
+                let reason = |name: &str| {
+                    view.lines()
+                        .find_map(|line| {
+                            let (prefix, detail) = line.split_once(name)?;
+                            prefix.contains("[ ]").then_some(detail.to_lowercase())
+                        })
+                        .unwrap_or_else(|| panic!("{name} missing from selection panel:\n{view}"))
+                };
+                let bus_only = reason("first.service");
+                let both = reason("second.service");
+                let code_only = reason("only-code.service");
+                assert!(
+                    bus_only.contains("bus") && !bus_only.contains("deleted"),
+                    "{view}"
+                );
+                assert!(both.contains("bus") && both.contains("deleted"), "{view}");
+                assert!(
+                    code_only.contains("deleted") && !code_only.contains("bus"),
+                    "{view}"
+                );
+                assert!(
+                    !root.path().join("inspected").exists(),
+                    "probed before selection"
+                );
+                assert!(
+                    !root.path().join("restarted").exists(),
+                    "restarted before selection"
+                );
+            }
+            if outcome == "service-plain" {
+                for (index, unit, deleted) in
+                    [("1", "first.service", false), ("2", "second.service", true)]
+                {
+                    let detail = output
+                        .lines()
+                        .find_map(|line| {
+                            let (prefix, detail) = line.split_once(unit)?;
+                            (prefix.trim().trim_end_matches(['.', ')']) == index).then_some(detail)
+                        })
+                        .unwrap_or_else(|| {
+                            panic!("{unit} missing from numbered choices:\n{output}")
+                        })
+                        .to_lowercase();
+                    assert!(detail.contains("bus"), "{output}");
+                    assert_eq!(detail.contains("deleted"), deleted, "{output}");
+                }
+            }
             let keys: &[u8] = match outcome {
                 "service-quit" | "service-running-quit" => b"q",
-                "service-skip" => b"s",
-                "service-plain" => b"1 9\n2\n",
+                "service-skip" | "service-warnings" => b"s",
+                "service-plain" => b"1 9\n2 2\n",
                 _ => b"j \r",
             };
             master.write_all(keys).unwrap();
@@ -363,7 +449,17 @@ if [ "$FIXTURE_OUTCOME" = service-failed ]; then exit 1; fi
         thread::sleep(Duration::from_millis(5));
     };
     let expected_exit = match outcome {
-        "success" | "direct" | "nested" | "service-restart" | "service-skip" | "service-plain" => 0,
+        "success"
+        | "direct"
+        | "nested"
+        | "service-restart"
+        | "service-confirmed"
+        | "service-clean-rerun"
+        | "service-warnings"
+        | "service-skip"
+        | "service-before-only"
+        | "service-after-only"
+        | "service-plain" => 0,
         "cancel" | "service-quit" | "service-running-quit" => 3,
         _ => 1,
     };
@@ -382,10 +478,79 @@ if [ "$FIXTURE_OUTCOME" = service-failed ]; then exit 1; fi
         );
     }
     let runs = root.path().join("state/update-all/runs");
-    let run = fs::read_dir(runs).unwrap().next().unwrap().unwrap().path();
+    let run = fs::read_dir(runs)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| Some(path.join("run.json")) != previous)
+        .unwrap();
     let artifact: serde_json::Value =
         serde_json::from_slice(&fs::read(run.join("run.json")).unwrap()).unwrap();
     if service {
+        let task = |id: &str| {
+            artifact["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|task| task["task_id"] == id)
+                .unwrap()
+        };
+        let yay = task("builtin/yay");
+        if matches!(outcome, "service-locked" | "service-lock-error") {
+            assert!(!root.path().join("yay-ran").exists());
+            assert!(!root.path().join("scanning-pid").exists());
+            assert!(!root.path().join("restarted").exists());
+            assert_eq!(yay["status"], "failed");
+            let row = &yay["report_sections"][0]["rows"][0];
+            assert_eq!(row["status"], "blocked");
+            assert_eq!(row["name"], lock.to_str().unwrap());
+            if outcome == "service-locked" {
+                assert_eq!(
+                    fs::read_to_string(&lock).unwrap(),
+                    "owned by the package manager"
+                );
+            } else {
+                assert!(yay["detail"].as_str().unwrap().contains("cannot check"));
+            }
+            return;
+        }
+        assert!(root.path().join("yay-ran").exists());
+        let effects = root.path().join("restarted");
+        let reads = fs::read_to_string(root.path().join("inspected")).unwrap_or_default();
+        if outcome == "service-clean-rerun" {
+            assert!(!cancelled, "a clean follow-up must not ask for a selection");
+            assert_eq!(
+                task("builtin/arch-update-services")["detail"],
+                "No pending service restarts"
+            );
+            assert_eq!(reads, "second.service\nsecond.service\n");
+            assert_eq!(
+                fs::read_to_string(effects).unwrap(),
+                "try-restart\n--\nsecond.service\n"
+            );
+            return;
+        }
+        if outcome == "service-warnings" {
+            assert_eq!(yay["completed_with_issues"], true);
+            let diagnostics = yay["report_sections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|section| section["key"] == "command_diagnostics")
+                .unwrap();
+            let notes = diagnostics["rows"].to_string();
+            assert!(
+                notes.contains("6 occurrences")
+                    && notes.contains("PGP signatures")
+                    && notes.contains("$srcdir/ tree"),
+                "{notes}"
+            );
+            let full_log = fs::read_to_string(run.join("task-builtin%2Fyay.log")).unwrap();
+            for n in 1..=6 {
+                assert!(full_log.contains(&format!(
+                    "held-{n}: ignoring package upgrade (1.0-1 => 1.1-1)"
+                )));
+            }
+        }
         if outcome == "service-bad-scan" {
             assert!(!cancelled && !root.path().join("restarted").exists());
             assert!(artifact
@@ -395,23 +560,25 @@ if [ "$FIXTURE_OUTCOME" = service-failed ]; then exit 1; fi
         }
         assert!(cancelled, "service test never sent input: {output}");
         if outcome == "service-running-quit" {
-            let pid = fs::read_to_string(root.path().join("scanning")).unwrap();
+            let pid = fs::read_to_string(root.path().join("scanning-pid")).unwrap();
             assert!(!std::path::Path::new("/proc").join(pid.trim()).exists());
         }
         let events = fs::read_to_string(run.join("events.jsonl")).unwrap();
         assert!(!events.contains("frontend_suspended"));
         assert!(!events.contains("arch-update -s"));
-        let effects = root.path().join("restarted");
         if matches!(
             outcome,
-            "service-restart" | "service-plain" | "service-failed"
+            "service-restart"
+                | "service-confirmed"
+                | "service-plain"
+                | "service-before-only"
+                | "service-after-only"
+                | "service-failed"
         ) {
-            let section = artifact["tasks"]
+            let section = task("builtin/arch-update-services")["report_sections"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter_map(|task| task["report_sections"].as_array())
-                .flatten()
                 .find(|section| section["key"] == "arch_update_services")
                 .unwrap();
             let rows = &section["rows"];
@@ -419,10 +586,58 @@ if [ "$FIXTURE_OUTCOME" = service-failed ]; then exit 1; fi
             assert_eq!(rows[2]["name"], "second.service");
             assert_eq!(
                 rows[2]["status"],
-                if outcome == "service-failed" {
-                    "failed"
+                match outcome {
+                    "service-failed" => "failed",
+                    "service-confirmed" => "updated",
+                    _ => "refreshed",
+                }
+            );
+            let note = rows[2]["note"].as_str().unwrap();
+            assert!(
+                note.contains("deleted") && note.contains("system bus"),
+                "{note}"
+            );
+            assert!(rows[0]["note"].as_str().unwrap().contains("system bus"));
+            assert!(!rows[0]["note"].as_str().unwrap().contains("deleted"));
+            if outcome == "service-confirmed" {
+                assert_eq!(rows[2]["before"], "PID:41");
+                assert_eq!(rows[2]["after"], "PID:42");
+                assert!(events.contains("restarted=1"));
+            }
+            if matches!(outcome, "service-before-only" | "service-after-only") {
+                let before_observed = outcome == "service-before-only";
+                let (before, after) = if before_observed {
+                    assert_eq!(rows[2]["before"], "PID:41");
+                    assert!(rows[2]["after"].is_null());
+                    ("PID:41", "-")
                 } else {
-                    "refreshed"
+                    assert!(rows[2]["before"].is_null());
+                    assert_eq!(rows[2]["after"], "PID:42");
+                    ("-", "PID:42")
+                };
+                let log = fs::read_to_string(run.join("run.log")).unwrap();
+                let mut formats = [false, false];
+                for line in log.lines().filter(|line| line.contains("Restart Req")) {
+                    if let Some((_, tail)) = line.split_once("second.service") {
+                        let columns = tail
+                            .split(|c: char| c.is_whitespace() || c == '│')
+                            .filter(|cell| !cell.is_empty())
+                            .take(2)
+                            .collect::<Vec<_>>();
+                        assert_eq!(columns, [before, after], "{line}");
+                        formats[usize::from(tail.contains('│'))] = true;
+                    }
+                }
+                assert_eq!(formats, [true, true], "missing restart report:\n{log}");
+            }
+            let sudo = fs::read_to_string(root.path().join("sudo.log")).unwrap();
+            assert!(!sudo.contains("systemctl show"), "{sudo}");
+            assert_eq!(
+                reads,
+                if outcome == "service-failed" {
+                    "second.service\n"
+                } else {
+                    "second.service\nsecond.service\n"
                 }
             );
             assert_eq!(rows[1]["name"], "sddm.service");
@@ -437,6 +652,7 @@ if [ "$FIXTURE_OUTCOME" = service-failed ]; then exit 1; fi
             );
         } else {
             assert!(!effects.exists());
+            assert!(reads.is_empty());
         }
         if matches!(outcome, "service-quit" | "service-running-quit") {
             assert_eq!(artifact["status"], "canceled");
@@ -538,17 +754,189 @@ fn custom_nested_sudo_reuses_startup_terminal_without_direct_parent_identity() {
     journey("dashboard", "async", "nested");
 }
 
+fn build_arch_fixture(provider: &std::path::Path) {
+    assert!(Command::new("rustc")
+        .args(["--edition=2021", "-C", "debuginfo=0"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/arch_update.rs"
+        ))
+        .arg("-o")
+        .arg(provider)
+        .status()
+        .unwrap()
+        .success());
+}
+
 #[test]
 fn service_review_stays_in_dashboard_and_a_single_quit_settles() {
+    let providers = TempDir::new().unwrap();
+    let provider = providers.path().join("arch-provider");
+    build_arch_fixture(&provider);
     for outcome in [
         "service-restart",
+        "service-confirmed",
+        "service-warnings",
+        "service-locked",
+        "service-lock-error",
         "service-bad-scan",
         "service-failed",
         "service-skip",
         "service-quit",
         "service-running-quit",
     ] {
-        journey("dashboard", "async", outcome);
+        journey_with_arch("dashboard", "async", outcome, Some(&provider));
     }
-    journey("plain", "async", "service-plain");
+    journey_with_arch("plain", "async", "service-plain", Some(&provider));
+}
+
+#[test]
+fn service_report_does_not_invent_an_unobserved_pid() {
+    let providers = TempDir::new().unwrap();
+    let provider = providers.path().join("arch-provider");
+    build_arch_fixture(&provider);
+    for outcome in ["service-before-only", "service-after-only"] {
+        journey_with_arch("dashboard", "async", outcome, Some(&provider));
+    }
+}
+
+fn run_yay_transaction_fixture(mode: &str, expect_success: bool) -> serde_json::Value {
+    let bin = TempDir::new().unwrap();
+    let provider = bin.path().join("yay");
+    build_arch_fixture(&provider);
+    let home = TempDir::new().unwrap();
+    let root = home.path();
+    let config = root.join("config/update-all");
+    fs::create_dir_all(config.join("catalog.d/local")).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        "[install]\nauto_update=false\n[updaters]\nrun_all_detected=false\n[tasks.tool_update]\nretries=0\ntimeout_secs=5\n",
+    )
+    .unwrap();
+    fs::write(
+        config.join("catalog.d/local/hold.toml"),
+        format!(
+            r#"
+[tasks."local/hold"]
+label="Fixture package manager"
+category="system"
+os=["linux"]
+detect_mode="command_available"
+command={:?}
+args=["-Syu", "--noconfirm"]
+policy_key="tool_update"
+report_parser="yay"
+"#,
+            provider.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_update-all"))
+        .env_clear()
+        .current_dir(root)
+        .env("HOME", root)
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("PATH", bin.path())
+        .env("FIXTURE_ROOT", root)
+        .env("FIXTURE_OUTCOME", mode)
+        .args([
+            "--ui",
+            "plain",
+            "--engine-mode",
+            "async",
+            "--only",
+            "local/hold",
+        ])
+        .output()
+        .unwrap();
+    if mode == "yay-resume-holds" {
+        assert!(matches!(output.status.code(), Some(0 | 2)), "{output:?}");
+        assert_eq!(
+            fs::read_to_string(root.join("yay-attempts")).unwrap(),
+            "-Syu --noconfirm\n-Syu --noconfirm --ignore recovery-target-debug\n"
+        );
+    } else {
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(!expect_success)),
+            "{output:?}"
+        );
+    }
+    let artifact: serde_json::Value =
+        serde_json::from_slice(&fs::read(completed_artifact(root).unwrap()).unwrap()).unwrap();
+    artifact["tasks"][0].clone()
+}
+
+fn yay_package_rows(task: &serde_json::Value) -> &[serde_json::Value] {
+    task["report_sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|section| section["key"] == "yay_packages")
+        .unwrap()["rows"]
+        .as_array()
+        .unwrap()
+}
+
+fn verify_held_upgrade_journey(succeeds: bool) {
+    let task = run_yay_transaction_fixture(
+        if succeeds {
+            "yay-hold-success"
+        } else {
+            "yay-hold-failure"
+        },
+        succeeds,
+    );
+    assert_eq!(
+        task["status"],
+        if succeeds { "completed" } else { "failed" }
+    );
+    let package_rows = yay_package_rows(&task);
+    let held = &package_rows[0];
+    assert_eq!(held["name"], "extra/held-settings");
+    assert_eq!(held["status"], "skipped");
+    let note = held["note"].as_str().unwrap();
+    assert!(!note.contains("resum"), "{note}");
+    assert!(note.contains("held") || note.contains("ignored"), "{note}");
+    assert_eq!(package_rows[1]["name"], "extra/unconfirmed-settings");
+    assert_eq!(
+        package_rows[1]["status"],
+        if succeeds { "updated" } else { "blocked" }
+    );
+    if succeeds {
+        assert!(held["after"].is_null(), "{held}");
+        assert_eq!(task["completed_with_issues"], true);
+    }
+}
+
+#[test]
+fn ignored_package_on_failed_first_transaction_is_not_reported_as_resumed() {
+    verify_held_upgrade_journey(false);
+}
+
+#[test]
+fn successful_yay_transaction_does_not_mark_a_held_proposal_as_updated() {
+    verify_held_upgrade_journey(true);
+}
+
+#[test]
+fn resumed_yay_report_distinguishes_configured_holds_and_actual_retry_exclusions() {
+    let task = run_yay_transaction_fixture("yay-resume-holds", true);
+    let rows = yay_package_rows(&task);
+    let find = |package: &str| rows.iter().find(|row| row["name"] == package).unwrap();
+    for name in ["extra/configured-hold", "extra/moving-settings"] {
+        let row = find(name);
+        assert_eq!(row["status"], "skipped", "{row}");
+        assert!(row["after"].is_null(), "{row}");
+        let note = row["note"].as_str().unwrap();
+        assert!(note.contains("held") && !note.contains("resum"), "{row}");
+    }
+    assert_eq!(find("extra/moving-settings")["before"], "2.0-1");
+    let excluded = find("extra/recovery-target-debug");
+    assert_eq!(excluded["status"], "skipped", "{excluded}");
+    assert_eq!(excluded["note"], "excluded from resumed bulk update");
+    let neighbor = find("extra/confirmed-neighbor");
+    assert_eq!(neighbor["status"], "updated", "{neighbor}");
+    assert_eq!(neighbor["after"], "5.0-1");
 }

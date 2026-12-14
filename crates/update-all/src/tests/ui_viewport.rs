@@ -2,6 +2,7 @@ use super::*;
 
 fn viewport_record(line: String, level: LogLevel) -> LogRecord {
     LogRecord {
+        report_version_change: None,
         ts_unix_ms: 0,
         task_id: "t".into(),
         level,
@@ -64,6 +65,7 @@ fn zero_retention_log_viewports_show_omissions_without_retaining_lines() {
                 model.push_task_log(viewport_record(text.into(), LogLevel::Info));
             }
             model.push_task_log(LogRecord {
+                report_version_change: None,
                 task_id: RUN_LOG_SCOPE.into(),
                 ..viewport_record("run record".into(), LogLevel::Info)
             });

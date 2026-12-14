@@ -1,15 +1,51 @@
 //! Review Arch's read-only checkservices inventory without lending it the terminal.
 use super::*;
+use crate::ui::{ServiceRestartCandidate, ServiceRestartReason};
+use crate::util::process::run_capture_stdout;
+use std::num::NonZeroU32;
+use uuid::Uuid;
 
-fn inventory(output: &str) -> Result<Vec<String>> {
+const MAPS: &str = ":: Services with broken maps files";
+const BUS: &str = ":: Services missing on the system bus";
+
+#[derive(Default, Debug)]
+struct Findings {
+    deleted_code: bool,
+    missing_bus_name: bool,
+}
+
+impl Findings {
+    fn reason(&self) -> ServiceRestartReason {
+        match (self.deleted_code, self.missing_bus_name) {
+            (true, true) => ServiceRestartReason::Both,
+            (true, false) => ServiceRestartReason::DeletedExecutableMapping,
+            (false, true) => ServiceRestartReason::MissingBusName,
+            (false, false) => ServiceRestartReason::Unspecified,
+        }
+    }
+}
+
+fn inventory(output: &str) -> Result<BTreeMap<String, Findings>> {
     let mut counts = 0;
     let mut remaining = 0;
-    let mut rows = Vec::new();
+    let mut heading = None;
+    let mut section = None;
+    let mut rows = BTreeMap::<String, Findings>::new();
     for line in output.lines().map(str::trim) {
-        if let Some(count) = line.strip_prefix("Found: ") {
+        if line.starts_with(":: ") {
+            if remaining != 0
+                || heading.is_some()
+                || !matches!((counts, line), (0, MAPS) | (1, BUS))
+            {
+                bail!("unexpected checkservices section");
+            }
+            heading = Some(line);
+        } else if let Some(count) = line.strip_prefix("Found: ") {
             if remaining != 0 {
                 bail!("incomplete service section");
             }
+            // Older headerless inventories are valid but do not prove the reason.
+            section = heading.take();
             counts += 1;
             remaining = count.parse::<usize>().context("invalid service count")?;
         } else if line.starts_with('\'') {
@@ -29,17 +65,64 @@ fn inventory(output: &str) -> Result<Vec<String>> {
             {
                 bail!("invalid service name in checkservices output");
             }
-            rows.push(unit.to_owned());
-        } else if !line.is_empty() && !line.starts_with(":: ") && !line.starts_with("-------8<") {
+            let findings = rows.entry(unit.to_owned()).or_default();
+            findings.deleted_code |= section == Some(MAPS);
+            findings.missing_bus_name |= section == Some(BUS);
+        } else if !line.is_empty() && !line.starts_with("-------8<") {
             bail!("checkservices reported a diagnostic or unsupported output; review the task log");
         }
     }
     if counts != 2 || remaining != 0 {
         bail!("incomplete checkservices inventory");
     }
-    rows.sort();
-    rows.dedup();
     Ok(rows)
+}
+
+struct ActiveProcess {
+    invocation: Uuid,
+    pid: NonZeroU32,
+}
+
+impl ActiveProcess {
+    fn parse(output: &str) -> Option<Self> {
+        let mut invocation = None;
+        let mut pid = None;
+        let mut active = false;
+        for line in output.lines() {
+            match line.split_once('=')? {
+                ("ActiveState", "active") if !active => active = true,
+                ("InvocationID", id) if invocation.is_none() => {
+                    invocation = Some(Uuid::parse_str(id).ok()?)
+                }
+                ("MainPID", value) if pid.is_none() => pid = Some(value.parse().ok()?),
+                _ => return None,
+            }
+        }
+        Some(Self {
+            invocation: invocation.filter(|id| active && !id.is_nil())?,
+            pid: pid?,
+        })
+    }
+
+    fn observe(unit: &str, policy: &TaskPolicy) -> Option<Self> {
+        // A read-only probe needs no elevation. Never replay a request to obtain proof.
+        let output = run_capture_stdout(
+            "systemctl",
+            [
+                "show",
+                "--property=ActiveState,InvocationID,MainPID",
+                "--",
+                unit,
+            ],
+            Some(policy.timeout.min(Duration::from_secs(2))),
+        )
+        .ok()?;
+        Self::parse(&output)
+    }
+
+    fn label(&self) -> String {
+        format!("PID:{}", self.pid)
+    }
 }
 
 fn display_manager(unit: &str) -> bool {
@@ -72,7 +155,7 @@ fn check(ctx: &SyncContext, id: &str) -> Result<()> {
     ctx.ensure_run_evidence_healthy()
 }
 
-fn choose(ctx: &SyncContext, id: &str, units: &[String]) -> Result<Vec<String>> {
+fn choose(ctx: &SyncContext, id: &str, units: &[ServiceRestartCandidate]) -> Result<Vec<String>> {
     if !ctx.emit_plain {
         if let Some(tx) = &ctx.event_tx {
             let (reply, receive) = mpsc::channel();
@@ -98,7 +181,7 @@ fn choose(ctx: &SyncContext, id: &str, units: &[String]) -> Result<Vec<String>> 
     }
     let _terminal = ctx.terminal_lease(id)?;
     for (i, unit) in units.iter().enumerate() {
-        crate::ua_outln!("{}  {}", i + 1, unit);
+        crate::ua_outln!("{}  {}  ({})", i + 1, unit.unit, unit.reason.description());
     }
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Ok(vec![]);
@@ -109,14 +192,14 @@ fn choose(ctx: &SyncContext, id: &str, units: &[String]) -> Result<Vec<String>> 
         );
         let answer = read_answer(ctx, id)?;
         if answer.trim() == "0" {
-            return Ok(units.to_vec());
+            return Ok(units.iter().map(|entry| entry.unit.clone()).collect());
         }
         let selected: Option<Vec<_>> = answer
             .split_whitespace()
             .map(|token| {
                 units
                     .get(token.parse::<usize>().ok()?.checked_sub(1)?)
-                    .cloned()
+                    .map(|entry| entry.unit.clone())
             })
             .collect();
         if let Some(selection) = selected {
@@ -185,10 +268,21 @@ pub(super) fn run(
         result.details.push("No pending service restarts".into());
         return Ok(result);
     }
+    for (unit, findings) in &units {
+        ctx.log_line(
+            &spec.id,
+            LogLevel::Info,
+            LogStream::Meta,
+            format!("{unit}: {}", findings.reason().description()),
+        );
+    }
     let eligible: Vec<_> = units
         .iter()
-        .filter(|u| !display_manager(u))
-        .cloned()
+        .filter(|(unit, _)| !display_manager(unit))
+        .map(|(unit, findings)| ServiceRestartCandidate {
+            unit: unit.clone(),
+            reason: findings.reason(),
+        })
         .collect();
     let selected = if eligible.is_empty() {
         vec![]
@@ -196,11 +290,16 @@ pub(super) fn run(
         choose(ctx, &spec.id, &eligible)?
     };
     check(ctx, &spec.id)?;
-    if selected.iter().any(|unit| !eligible.contains(unit)) {
+    if selected
+        .iter()
+        .any(|selected| !eligible.iter().any(|entry| &entry.unit == selected))
+    {
         bail!("selection outside service inventory");
     }
     let mut rows = Vec::new();
-    for unit in units {
+    for (unit, findings) in units {
+        let mut before = None;
+        let mut after = None;
         let (status, note) = if display_manager(&unit) {
             (
                 TaskReportStatus::Skipped,
@@ -210,11 +309,25 @@ pub(super) fn run(
             let mut restart = cmd.clone();
             restart.program = "systemctl".into();
             restart.args = vec!["try-restart".into(), "--".into(), unit.clone()];
+            check(ctx, &spec.id)?;
+            before = ActiveProcess::observe(&unit, policy);
             match execute(&restart) {
-                Ok(_) => (
-                    TaskReportStatus::Refreshed,
-                    "restart requested for active service".to_owned(),
-                ),
+                Ok(_) => {
+                    check(ctx, &spec.id)?;
+                    after = ActiveProcess::observe(&unit, policy);
+                    if matches!((&before, &after), (Some(a), Some(b)) if a.invocation != b.invocation && a.pid != b.pid)
+                    {
+                        (
+                            TaskReportStatus::Updated,
+                            "new active invocation observed".to_owned(),
+                        )
+                    } else {
+                        (
+                            TaskReportStatus::Refreshed,
+                            "restart requested; new active process not confirmed".to_owned(),
+                        )
+                    }
+                }
                 Err(e) if e.is::<crate::Cancelled>() => return Err(e),
                 Err(e) => {
                     result.status = TaskStatus::Failed;
@@ -227,9 +340,9 @@ pub(super) fn run(
         rows.push(TaskReportRow {
             name: unit,
             status,
-            before: None,
-            after: None,
-            note: Some(note),
+            before: before.map(|process| process.label()),
+            after: after.map(|process| process.label()),
+            note: Some(format!("{}; {note}", findings.reason().description())),
         });
     }
     result.report_sections.push(TaskReportSection {
@@ -247,7 +360,7 @@ mod tests {
     fn accepts_complete_scan_and_identifies_display_managers() {
         let output="Found: 3\n'alpha.service'\n'alpha.service'\n'sddm.service'\nFound: 1\n'worker@1.service'";
         assert_eq!(
-            inventory(output).unwrap(),
+            inventory(output).unwrap().into_keys().collect::<Vec<_>>(),
             ["alpha.service", "sddm.service", "worker@1.service"]
         );
         assert!(display_manager("sddm.service"));
@@ -259,8 +372,27 @@ mod tests {
             "'x.service'\nFound: 1\nFound: 0",
             "Found: 1\n'--bad.service'\nFound: 0",
             "Found: 1\n'x*.service'\nFound: 0",
+            ":: Services missing on the system bus\nFound: 1\n'x.service'\nFound: 0",
+            ":: Unknown scanner section\nFound: 1\n'x.service'\nFound: 0",
         ] {
             assert!(inventory(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn restart_observation_requires_an_unambiguous_live_invocation() {
+        let active =
+            "ActiveState=active\nMainPID=12\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(ActiveProcess::parse(active).unwrap().pid.get(), 12);
+        for invalid in [
+            active.replace("active", "inactive"),
+            active.replace("12", "0"),
+            active.replace(&"a".repeat(32), &"0".repeat(32)),
+            active.replace(&"a".repeat(32), "not-an-id"),
+            format!("{active}\nMainPID=13"),
+            "MainPID=13\nActiveState=active".to_string(),
+        ] {
+            assert!(ActiveProcess::parse(&invalid).is_none(), "{invalid}");
         }
     }
 }

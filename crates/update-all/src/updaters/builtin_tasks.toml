@@ -501,23 +501,6 @@ interactive = false
 external_window = false
 shell = false
 
-[[tasks.report_patterns]]
-pattern = '^pacman database lock (?P<path>/\S*db\.lck) is present$'
-section_key = "package_recovery"
-section_title = "Package Recovery Actions"
-status = "blocked"
-name = "{path}"
-before = "-"
-after = "-"
-note = "pacman database lock is present; verify no package manager is running before clearing stale locks"
-
-[[tasks.pre_commands]]
-program = "/bin/sh"
-args = [
-  "-c",
-  'lock_path="${UPDATE_ALL_PACMAN_DB_LOCK:-/var/lib/pacman/db.lck}"; if [ -e "$lock_path" ]; then echo "pacman database lock $lock_path is present" >&2; exit 75; fi',
-]
-
 [[tasks]]
 id = "arch-update-services"
 label = "Svc Restart"

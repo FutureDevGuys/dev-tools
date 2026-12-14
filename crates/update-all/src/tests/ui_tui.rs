@@ -286,6 +286,53 @@ fn header_includes_compact_run_identity_when_space_allows() {
 }
 
 #[test]
+fn base64_encode_matches_rfc4648_vectors() {
+    for (input, expected) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v")] {
+        assert_eq!(base64_encode(input.as_bytes()), expected);
+    }
+}
+
+#[test]
+fn copy_run_text_requests_full_acknowledged_name_uuid_and_locator() {
+    let id = "12345678-1234-1234-1234-123456789abc";
+    let mut model = Model::new(200, true, true);
+    let mut out = Vec::new();
+    copy_run_text(&mut model, RunCopy::All, &mut out);
+    assert!(out.is_empty());
+    assert!(model.copy_notice.is_some());
+
+    model.set_run_identity(id.to_string(), "nightly".to_string());
+    let name = "a-very-long-acknowledged-run-name-that-is-never-clipped";
+    model.set_display_name(name.to_string());
+    for (what, expected) in [
+        (RunCopy::Name, name.to_string()),
+        (RunCopy::Id, id.to_string()),
+        (
+            RunCopy::All,
+            format!("name: {name}\nid: {id}\ninspect: update-all runs inspect --by uuid {id}"),
+        ),
+    ] {
+        let mut out = Vec::new();
+        copy_run_text(&mut model, what, &mut out);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("\x1b]52;c;{}\x07", base64_encode(expected.as_bytes()))
+        );
+    }
+    assert!(model.copy_notice.as_deref().unwrap().contains("Requested"));
+}
+
+#[test]
+fn condensed_versions_still_classify_as_changes() {
+    assert!(should_highlight_before_after_values(
+        "….10.1.878bda3-1",
+        "….10.2.bbb5732-1"
+    ));
+    assert!(!should_highlight_before_after_values("…", "-"));
+    assert!(!should_highlight_before_after_values("1.2.3", "1.2.3"));
+}
+
+#[test]
 fn rename_key_sends_rename_control_event() {
     let mut model = Model::new(200, true, true);
     model.set_run_identity("run-id".to_string(), "run-id".to_string());
@@ -876,6 +923,7 @@ fn stylize_log_body_colors_report_note_tags_only() {
 #[test]
 fn block_report_notes_are_report_notes_and_keep_highlight_state() {
     let note = LogRecord {
+        report_version_change: None,
         ts_unix_ms: 0,
         task_id: "scoop-all".to_string(),
         level: LogLevel::Warn,
@@ -911,6 +959,7 @@ fn block_report_notes_are_report_notes_and_keep_highlight_state() {
 #[test]
 fn pass_and_same_report_notes_are_report_notes_and_keep_highlight_state() {
     let pass_note = LogRecord {
+        report_version_change: None,
         ts_unix_ms: 0,
         task_id: "completions".to_string(),
         level: LogLevel::Info,
@@ -918,6 +967,7 @@ fn pass_and_same_report_notes_are_report_notes_and_keep_highlight_state() {
         line: "  [PASS] generated shell completions".to_string(),
     };
     let same_note = LogRecord {
+        report_version_change: None,
         ts_unix_ms: 1,
         task_id: "cargo".to_string(),
         level: LogLevel::Info,
@@ -1082,6 +1132,7 @@ fn section_specific_outcomes_use_semantic_colors_in_box_rollups() {
 #[test]
 fn status_only_report_tables_keep_highlight_state_and_color_only_status_cells() {
     let title = LogRecord {
+        report_version_change: None,
         ts_unix_ms: 1,
         task_id: "completions".to_string(),
         level: LogLevel::Info,
@@ -1089,6 +1140,7 @@ fn status_only_report_tables_keep_highlight_state_and_color_only_status_cells() 
         line: "Completion Audit Results".to_string(),
     };
     let header = LogRecord {
+        report_version_change: None,
         ts_unix_ms: 2,
         task_id: "completions".to_string(),
         level: LogLevel::Info,
@@ -1096,6 +1148,7 @@ fn status_only_report_tables_keep_highlight_state_and_color_only_status_cells() 
         line: "Check  Code  Detail  Outcome".to_string(),
     };
     let row = LogRecord {
+        report_version_change: None,
         ts_unix_ms: 3,
         task_id: "completions".to_string(),
         level: LogLevel::Info,
@@ -1558,6 +1611,7 @@ fn stylize_box_table_row_ignores_parenthetical_available_note_when_base_version_
 #[test]
 fn stylize_log_body_highlights_update_details_before_after_columns() {
     let title = LogRecord {
+        report_version_change: None,
         ts_unix_ms: 1,
         task_id: "runtime".to_string(),
         level: LogLevel::Info,
@@ -1565,6 +1619,7 @@ fn stylize_log_body_highlights_update_details_before_after_columns() {
         line: "Update Details".to_string(),
     };
     let header = LogRecord {
+        report_version_change: None,
         ts_unix_ms: 2,
         task_id: "runtime".to_string(),
         level: LogLevel::Info,
@@ -1645,6 +1700,7 @@ fn stylize_log_body_highlights_before_after_versions() {
 fn stylize_log_body_leaves_equal_before_after_versions_neutral() {
     let records = vec![
         LogRecord {
+            report_version_change: None,
             ts_unix_ms: 1,
             task_id: "skills".to_string(),
             level: LogLevel::Info,
@@ -1652,6 +1708,7 @@ fn stylize_log_body_leaves_equal_before_after_versions_neutral() {
             line: "  Before: 2026.3.28".to_string(),
         },
         LogRecord {
+            report_version_change: None,
             ts_unix_ms: 2,
             task_id: "skills".to_string(),
             level: LogLevel::Info,
@@ -1687,6 +1744,7 @@ fn stylize_log_body_leaves_equal_before_after_versions_neutral() {
 fn labeled_version_color_mode_does_not_pair_across_tasks_or_streams() {
     let records = vec![
         LogRecord {
+            report_version_change: None,
             ts_unix_ms: 1,
             task_id: "cargo".to_string(),
             level: LogLevel::Info,
@@ -1694,6 +1752,7 @@ fn labeled_version_color_mode_does_not_pair_across_tasks_or_streams() {
             line: "  Before: v0.21.14".to_string(),
         },
         LogRecord {
+            report_version_change: None,
             ts_unix_ms: 2,
             task_id: "go".to_string(),
             level: LogLevel::Info,
@@ -1701,6 +1760,7 @@ fn labeled_version_color_mode_does_not_pair_across_tasks_or_streams() {
             line: "  After: v0.21.14".to_string(),
         },
         LogRecord {
+            report_version_change: None,
             ts_unix_ms: 3,
             task_id: "npm".to_string(),
             level: LogLevel::Info,
@@ -1708,6 +1768,7 @@ fn labeled_version_color_mode_does_not_pair_across_tasks_or_streams() {
             line: "  Before: 1.2.3".to_string(),
         },
         LogRecord {
+            report_version_change: None,
             ts_unix_ms: 4,
             task_id: "npm".to_string(),
             level: LogLevel::Info,
@@ -1847,6 +1908,7 @@ fn fit_task_status_detail_uses_display_width_for_unicode() {
 #[test]
 fn report_highlight_state_requires_report_title_and_header() {
     let title = LogRecord {
+        report_version_change: None,
         ts_unix_ms: 1,
         task_id: "runtime".to_string(),
         level: LogLevel::Info,
@@ -1854,6 +1916,7 @@ fn report_highlight_state_requires_report_title_and_header() {
         line: "Scoop Package Results".to_string(),
     };
     let header = LogRecord {
+        report_version_change: None,
         ts_unix_ms: 2,
         task_id: "runtime".to_string(),
         level: LogLevel::Info,
@@ -1861,6 +1924,7 @@ fn report_highlight_state_requires_report_title_and_header() {
         line: "Package  Before  After  Outcome".to_string(),
     };
     let row = LogRecord {
+        report_version_change: None,
         ts_unix_ms: 3,
         task_id: "runtime".to_string(),
         level: LogLevel::Info,
@@ -1868,6 +1932,7 @@ fn report_highlight_state_requires_report_title_and_header() {
         line: "nodejs-lts  24.13.1  24.14.0  Unchanged".to_string(),
     };
     let foreign = LogRecord {
+        report_version_change: None,
         ts_unix_ms: 4,
         task_id: "scoop-all".to_string(),
         level: LogLevel::Info,
@@ -1898,6 +1963,7 @@ fn report_highlight_state_requires_report_title_and_header() {
 #[test]
 fn report_highlight_state_accepts_update_details_header() {
     let title = LogRecord {
+        report_version_change: None,
         ts_unix_ms: 1,
         task_id: "runtime".to_string(),
         level: LogLevel::Info,
@@ -1905,6 +1971,7 @@ fn report_highlight_state_accepts_update_details_header() {
         line: "Update Details".to_string(),
     };
     let header = LogRecord {
+        report_version_change: None,
         ts_unix_ms: 2,
         task_id: "runtime".to_string(),
         level: LogLevel::Info,
@@ -1912,6 +1979,7 @@ fn report_highlight_state_accepts_update_details_header() {
         line: "Task  Package  Before  After  Notes".to_string(),
     };
     let row = LogRecord {
+        report_version_change: None,
         ts_unix_ms: 3,
         task_id: "runtime".to_string(),
         level: LogLevel::Info,
@@ -2089,6 +2157,7 @@ fn coalesces_consecutive_progress_lines_for_same_task_and_stream() {
     model.register_task("yay".into(), "Yay".into(), Vec::new(), false);
 
     model.push_task_log(LogRecord {
+        report_version_change: None,
         ts_unix_ms: 1,
         task_id: "yay".to_string(),
         level: LogLevel::Info,
@@ -2096,6 +2165,7 @@ fn coalesces_consecutive_progress_lines_for_same_task_and_stream() {
         line: "% Total    % Received % Xferd".to_string(),
     });
     model.push_task_log(LogRecord {
+        report_version_change: None,
         ts_unix_ms: 2,
         task_id: "yay".to_string(),
         level: LogLevel::Info,
@@ -2103,6 +2173,7 @@ fn coalesces_consecutive_progress_lines_for_same_task_and_stream() {
         line: "  5  6.10M   5 356.4k   0      0".to_string(),
     });
     model.push_task_log(LogRecord {
+        report_version_change: None,
         ts_unix_ms: 3,
         task_id: "yay".to_string(),
         level: LogLevel::Info,
@@ -2124,6 +2195,7 @@ fn task_logs_replay_records_received_before_registration() {
     let mut model = Model::new(200, true, true);
 
     model.push_task_log(LogRecord {
+        report_version_change: None,
         ts_unix_ms: 1,
         task_id: "builtin/npm".to_string(),
         level: LogLevel::Warn,
@@ -2131,6 +2203,7 @@ fn task_logs_replay_records_received_before_registration() {
         line: "npm error code ETIMEDOUT".to_string(),
     });
     model.push_task_log(LogRecord {
+        report_version_change: None,
         ts_unix_ms: 2,
         task_id: "builtin/pipx".to_string(),
         level: LogLevel::Info,
@@ -2164,6 +2237,7 @@ fn run_scoped_logs_stay_global_and_never_become_orphan_tasks() {
     let mut model = Model::new(200, true, true);
     model.register_task("builtin/npm".into(), "NPM".into(), Vec::new(), false);
     model.push_task_log(LogRecord {
+        report_version_change: None,
         ts_unix_ms: 1,
         task_id: RUN_LOG_SCOPE.to_string(),
         level: LogLevel::Info,
@@ -2182,6 +2256,7 @@ fn does_not_coalesce_non_progress_or_other_streams() {
     model.register_task("yay".into(), "Yay".into(), Vec::new(), false);
 
     model.push_task_log(LogRecord {
+        report_version_change: None,
         ts_unix_ms: 1,
         task_id: "yay".to_string(),
         level: LogLevel::Info,
@@ -2189,6 +2264,7 @@ fn does_not_coalesce_non_progress_or_other_streams() {
         line: "core downloading...".to_string(),
     });
     model.push_task_log(LogRecord {
+        report_version_change: None,
         ts_unix_ms: 2,
         task_id: "yay".to_string(),
         level: LogLevel::Info,
@@ -2196,6 +2272,7 @@ fn does_not_coalesce_non_progress_or_other_streams() {
         line: "  5  6.10M   5 356.4k   0      0".to_string(),
     });
     model.push_task_log(LogRecord {
+        report_version_change: None,
         ts_unix_ms: 3,
         task_id: "yay".to_string(),
         level: LogLevel::Info,
@@ -2229,6 +2306,7 @@ fn does_not_coalesce_diagnostics_or_package_messages_containing_byte_counts() {
         model.register_task("test".into(), "Test".into(), Vec::new(), false);
         for (index, line) in lines.into_iter().enumerate() {
             model.push_task_log(LogRecord {
+                report_version_change: None,
                 ts_unix_ms: index as u64,
                 task_id: "test".to_string(),
                 level,
@@ -2269,6 +2347,7 @@ fn detects_interactive_prompt_lines() {
 fn arch_service_prompt_context_prefers_services_block() {
     let logs = VecDeque::from([
         LogRecord {
+            report_version_change: None,
             ts_unix_ms: 1,
             task_id: "arch-update-services".to_string(),
             level: LogLevel::Info,
@@ -2276,6 +2355,7 @@ fn arch_service_prompt_context_prefers_services_block() {
             line: "checking service restart requirements".to_string(),
         },
         LogRecord {
+            report_version_change: None,
             ts_unix_ms: 2,
             task_id: "arch-update-services".to_string(),
             level: LogLevel::Info,
@@ -2283,6 +2363,7 @@ fn arch_service_prompt_context_prefers_services_block() {
             line: "==> Services:".to_string(),
         },
         LogRecord {
+            report_version_change: None,
             ts_unix_ms: 3,
             task_id: "arch-update-services".to_string(),
             level: LogLevel::Info,
@@ -2290,6 +2371,7 @@ fn arch_service_prompt_context_prefers_services_block() {
             line: "1 - sshd.service".to_string(),
         },
         LogRecord {
+            report_version_change: None,
             ts_unix_ms: 4,
             task_id: "arch-update-services".to_string(),
             level: LogLevel::Info,
@@ -2297,6 +2379,7 @@ fn arch_service_prompt_context_prefers_services_block() {
             line: "2 - docker.service".to_string(),
         },
         LogRecord {
+            report_version_change: None,
             ts_unix_ms: 5,
             task_id: "arch-update-services".to_string(),
             level: LogLevel::Info,
@@ -2327,6 +2410,7 @@ fn prompt_overlay_context_lines_only_uses_arch_service_prompts() {
     model.set_task_state("yay", TaskState::Running, None);
     model.set_task_input_state("yay", true);
     model.push_task_log(LogRecord {
+        report_version_change: None,
         ts_unix_ms: 1,
         task_id: "yay".to_string(),
         level: LogLevel::Info,
@@ -2345,6 +2429,7 @@ fn prompt_like_logs_do_not_create_requests_without_runtime_events() {
     model.set_task_state("yay", TaskState::Running, None);
     model.set_task_input_state("yay", true);
     model.push_task_log(LogRecord {
+        report_version_change: None,
         ts_unix_ms: 1,
         task_id: "yay".to_string(),
         level: LogLevel::Info,
@@ -2352,6 +2437,7 @@ fn prompt_like_logs_do_not_create_requests_without_runtime_events() {
         line: ":: Synchronizing package databases...".to_string(),
     });
     model.push_task_log(LogRecord {
+        report_version_change: None,
         ts_unix_ms: 2,
         task_id: "yay".to_string(),
         level: LogLevel::Info,
@@ -2555,6 +2641,7 @@ fn sequential_prompt_generations_replace_submitted_state_without_log_heuristics(
     assert!(model.prompt_is_submitted());
 
     model.push_task_log(LogRecord {
+        report_version_change: None,
         ts_unix_ms: 99,
         task_id: "builtin/demo".to_string(),
         level: LogLevel::Info,
@@ -2719,6 +2806,7 @@ fn prompt_request_remains_until_explicit_cancellation() {
     model.set_task_input_state("yay", true);
     model.set_prompt_request("yay".to_string(), 1, "==> Packages to exclude:".to_string());
     model.push_task_log(LogRecord {
+        report_version_change: None,
         ts_unix_ms: 2,
         task_id: "yay".to_string(),
         level: LogLevel::Info,
@@ -2740,6 +2828,7 @@ fn prompt_remains_visible_when_other_tasks_log() {
     model.set_task_input_state("yay", true);
     model.set_prompt_request("yay".to_string(), 1, "==> Packages to exclude:".to_string());
     model.push_task_log(LogRecord {
+        report_version_change: None,
         ts_unix_ms: 2,
         task_id: "npm".to_string(),
         level: LogLevel::Info,
@@ -2762,6 +2851,7 @@ fn prompt_is_hidden_without_active_input_channel() {
     model.set_task_state("yay", TaskState::Running, None);
     model.set_prompt_request("yay".to_string(), 1, "==> Packages to exclude:".to_string());
     model.push_task_log(LogRecord {
+        report_version_change: None,
         ts_unix_ms: 1,
         task_id: "yay".to_string(),
         level: LogLevel::Info,
@@ -2937,6 +3027,7 @@ fn esc_restores_task_log_offset_after_search_jump() {
 
     for i in 0..30u64 {
         model.push_task_log(LogRecord {
+            report_version_change: None,
             ts_unix_ms: i * 1000,
             task_id: "npm".to_string(),
             level: LogLevel::Info,
@@ -3002,6 +3093,7 @@ fn esc_restores_global_log_offset_after_search_jump() {
 
     for i in 0..30u64 {
         model.push_task_log(LogRecord {
+            report_version_change: None,
             ts_unix_ms: i * 1000,
             task_id: "npm".to_string(),
             level: LogLevel::Info,
@@ -3119,6 +3211,7 @@ fn slice_logs_overscroll_keeps_full_top_viewport() {
     let mut logs = VecDeque::new();
     for i in 0..10u64 {
         logs.push_back(LogRecord {
+            report_version_change: None,
             ts_unix_ms: i * 1000,
             task_id: "npm".to_string(),
             level: LogLevel::Info,
@@ -3137,6 +3230,7 @@ fn slice_logs_bottom_and_one_step_up_are_stable() {
     let mut logs = VecDeque::new();
     for i in 0..8u64 {
         logs.push_back(LogRecord {
+            report_version_change: None,
             ts_unix_ms: i * 1000,
             task_id: "npm".to_string(),
             level: LogLevel::Info,
@@ -3165,6 +3259,7 @@ fn task_log_view_shows_truncation_banner() {
     model.selected_task = 0;
     for i in 0..5u64 {
         model.push_task_log(LogRecord {
+            report_version_change: None,
             ts_unix_ms: i * 1000,
             task_id: "npm".to_string(),
             level: LogLevel::Info,
@@ -3186,6 +3281,7 @@ fn dashboard_shows_evicted_log_counts_while_following_the_tail() {
     model.register_task("fixture".into(), "Fixture".into(), Vec::new(), false);
     for index in 0..43 {
         model.push_task_log(LogRecord {
+            report_version_change: None,
             ts_unix_ms: index,
             task_id: "fixture".into(),
             level: LogLevel::Info,
@@ -3306,6 +3402,7 @@ fn raw_diagnostic_badges_follow_severity_independently_of_stream() {
             (LogLevel::Error, "npm ERR! code EACCES", "ERROR", Color::Red),
         ] {
             let rec = LogRecord {
+                report_version_change: None,
                 ts_unix_ms: 0,
                 task_id: "local/fidelity".into(),
                 level,
@@ -3349,6 +3446,7 @@ fn raw_diagnostic_badges_render_in_focused_and_global_logs() {
         (LogStream::Stderr, LogLevel::Error, "error: stderr", "ERROR"),
     ] {
         model.push_task_log(LogRecord {
+            report_version_change: None,
             ts_unix_ms: 0,
             task_id: "local/fidelity".into(),
             level,
@@ -3380,6 +3478,7 @@ fn raw_diagnostic_badges_leave_neutral_and_report_display_kinds_unchanged() {
     for stream in [LogStream::Stdout, LogStream::Stderr] {
         for level in [LogLevel::Trace, LogLevel::Info] {
             let rec = LogRecord {
+                report_version_change: None,
                 ts_unix_ms: 0,
                 task_id: "task".into(),
                 level,
@@ -3403,6 +3502,7 @@ fn raw_diagnostic_badges_leave_neutral_and_report_display_kinds_unchanged() {
         (LogStream::Stdin, "user input", LogDisplayKind::Plain),
     ] {
         let rec = LogRecord {
+            report_version_change: None,
             ts_unix_ms: 0,
             task_id: "task".into(),
             level: LogLevel::Warn,
@@ -3417,6 +3517,7 @@ fn raw_diagnostic_badges_leave_neutral_and_report_display_kinds_unchanged() {
 fn raw_diagnostic_badges_preserve_prompt_precedence() {
     for level in [LogLevel::Warn, LogLevel::Error] {
         let rec = LogRecord {
+            report_version_change: None,
             ts_unix_ms: 0,
             task_id: "task".into(),
             level,
@@ -3441,6 +3542,7 @@ fn raw_diagnostic_badges_preserve_prompt_precedence() {
 #[test]
 fn raw_diagnostic_badges_preserve_search_highlighting() {
     let rec = LogRecord {
+        report_version_change: None,
         ts_unix_ms: 0,
         task_id: "task".into(),
         level: LogLevel::Warn,
@@ -3467,6 +3569,7 @@ fn raw_diagnostic_badge_width_matches_wrapped_rendering() {
     for level in [LogLevel::Warn, LogLevel::Error] {
         for include_task in [false, true] {
             let rec = LogRecord {
+                report_version_change: None,
                 ts_unix_ms: 0,
                 task_id: "local/fidelity".into(),
                 level,
@@ -3495,6 +3598,7 @@ fn global_log_view_shows_truncation_pager_hint() {
     let mut model = Model::new(2, true, true);
     for i in 0..5u64 {
         model.push_task_log(LogRecord {
+            report_version_change: None,
             ts_unix_ms: i * 1000,
             task_id: "runtime".to_string(),
             level: LogLevel::Info,
@@ -3570,6 +3674,7 @@ fn prompt_lines_render_with_single_prompt_badge() {
     model.register_task("yay".into(), "Yay".into(), Vec::new(), true);
     model.selected_task = 0;
     model.push_task_log(LogRecord {
+        report_version_change: None,
         ts_unix_ms: 1,
         task_id: "yay".to_string(),
         level: LogLevel::Info,
@@ -3625,6 +3730,7 @@ fn focused_task_logs_render_bounded_viewport_from_large_retention() {
     model.selected_task = 0;
     for i in 0..1_000u64 {
         model.push_task_log(LogRecord {
+            report_version_change: None,
             ts_unix_ms: i * 1000,
             task_id: "npm".to_string(),
             level: LogLevel::Info,
@@ -3655,6 +3761,7 @@ fn global_logs_render_bounded_viewport_from_large_retention() {
     let mut model = Model::new(20_000, true, true);
     for i in 0..1_000u64 {
         model.push_task_log(LogRecord {
+            report_version_change: None,
             ts_unix_ms: i * 1000,
             task_id: "runtime".to_string(),
             level: LogLevel::Info,

@@ -1,7 +1,8 @@
 use crate::ui::{
     is_report_meta_line, is_report_note_line, looks_like_interactive_prompt, DashboardEvent,
     DashboardQuitBehavior, DashboardReceiver, LogLevel, LogRecord, LogStream, LogViewTarget,
-    MouseRowStride, TaskPresentation, TaskState, UiControlEvent, RUN_LOG_SCOPE,
+    MouseRowStride, ServiceRestartCandidate, ServiceRestartReason, TaskPresentation, TaskState,
+    UiControlEvent, RUN_LOG_SCOPE,
 };
 use anyhow::{Context, Result};
 use crossterm::event::{
@@ -22,7 +23,7 @@ use ratatui::Terminal;
 use regex::Regex;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write as _};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -121,6 +122,7 @@ struct ServiceReviewState {
     task_id: String,
     units: Vec<String>,
     labels: Vec<String>,
+    reasons: Vec<ServiceRestartReason>,
     selected: Vec<bool>,
     cursor: usize,
     offset: usize,
@@ -133,16 +135,22 @@ struct ServiceReviewState {
 impl ServiceReviewState {
     fn new(
         task_id: String,
-        units: Vec<String>,
+        candidates: Vec<ServiceRestartCandidate>,
         reply: Sender<Vec<String>>,
         waits_for_prompt: Option<(String, u64)>,
     ) -> Self {
-        let labels = units.iter().map(|unit| sanitize_log_line(unit)).collect();
-        let selected = vec![false; units.len()];
+        let labels = candidates
+            .iter()
+            .map(|entry| sanitize_log_line(&entry.unit))
+            .collect();
+        let reasons = candidates.iter().map(|entry| entry.reason).collect();
+        let selected = vec![false; candidates.len()];
+        let units = candidates.into_iter().map(|entry| entry.unit).collect();
         Self {
             task_id,
             units,
             labels,
+            reasons,
             selected,
             cursor: 0,
             offset: 0,
@@ -265,6 +273,8 @@ struct Model {
     started_at: Instant,
     run_id: Option<String>,
     display_name: Option<String>,
+    /// Transient footer feedback for the last clipboard request.
+    copy_notice: Option<String>,
     run_completed_at: Option<Instant>,
     run_complete: Option<bool>,
     run_canceled: bool,
@@ -335,6 +345,7 @@ impl Model {
             started_at: Instant::now(),
             run_id: None,
             display_name: None,
+            copy_notice: None,
             run_completed_at: None,
             run_complete: None,
             run_canceled: false,
@@ -561,7 +572,7 @@ impl Model {
     fn open_service_review(
         &mut self,
         task_id: String,
-        units: Vec<String>,
+        units: Vec<ServiceRestartCandidate>,
         reply: Sender<Vec<String>>,
     ) {
         self.dismiss_service_review();
@@ -1212,6 +1223,7 @@ fn handle_key_event(
     if key.kind == KeyEventKind::Release {
         return false;
     }
+    model.copy_notice = None;
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
     {
         model.park_service_review();
@@ -1269,6 +1281,14 @@ fn handle_key_event(
                 buffer: model.search_spec(model.active_pane).query.clone(),
                 error: None,
             });
+        }
+        KeyCode::Char('y' | 'Y' | 'i') if matches!(model.modal_owner(), ModalOwner::None) => {
+            let what = match code {
+                KeyCode::Char('y') => RunCopy::Name,
+                KeyCode::Char('Y') => RunCopy::Id,
+                _ => RunCopy::All,
+            };
+            copy_run_text(model, what, &mut io::stdout());
         }
         KeyCode::Char('r') => {
             model.rename_edit = Some(RenameEditState {
@@ -2431,6 +2451,82 @@ fn render_header_spans(
     spans
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunCopy {
+    Name,
+    Id,
+    All,
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(TABLE[(n >> 18 & 63) as usize] as char);
+        out.push(TABLE[(n >> 12 & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6 & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Requests a terminal clipboard copy (OSC 52) of the acknowledged run identity.
+/// Terminals may ignore the request, so the notice only says it was requested.
+/// Only the full name, the UUID and the `runs inspect --by uuid` locator are sent;
+/// no local paths.
+fn copy_run_text(model: &mut Model, what: RunCopy, out: &mut impl io::Write) {
+    let run_id = model
+        .run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    let Some(run_id) = run_id else {
+        model.copy_notice = Some("Run identity not acknowledged yet; nothing to copy".to_string());
+        return;
+    };
+    let name: String = model
+        .display_name
+        .as_deref()
+        .unwrap_or(&run_id)
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect();
+    let (label, text) = match what {
+        RunCopy::Name => ("name", name),
+        RunCopy::Id => ("UUID", run_id),
+        RunCopy::All => {
+            let text = format!(
+                "name: {name}\nid: {run_id}\ninspect: update-all runs inspect --by uuid {run_id}"
+            );
+            ("name, UUID and inspect command", text)
+        }
+    };
+    let sequence = format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes()));
+    model.copy_notice = Some(
+        match out
+            .write_all(sequence.as_bytes())
+            .and_then(|()| out.flush())
+        {
+            Ok(()) => {
+                format!("Requested clipboard copy of run {label} (OSC 52; terminal may ignore it)")
+            }
+            Err(err) => format!("Clipboard copy request failed: {err}"),
+        },
+    );
+}
+
 fn compact_run_identity(model: &Model, width: usize) -> String {
     let run_id = model.run_id.as_deref().unwrap_or("");
     if run_id.is_empty() {
@@ -2536,6 +2632,7 @@ fn render_footer_lines(model: &Model, width: usize) -> Vec<Line<'static>> {
         ("w", "wrap logs"),
         ("z/Space", "focus logs"),
         ("m", "open log"),
+        ("y/Y/i", "copy run"),
     ];
     if model.run_complete.is_some() {
         hints.push((
@@ -2609,6 +2706,12 @@ fn render_footer_lines(model: &Model, width: usize) -> Vec<Line<'static>> {
                 seconds % 60
             ),
             Style::default().fg(Color::Yellow),
+        )));
+    }
+    if let Some(notice) = &model.copy_notice {
+        lines.push(Line::from(Span::styled(
+            notice.clone(),
+            Style::default().fg(Color::Cyan),
         )));
     }
     lines.extend(shortcut_lines);
@@ -3240,12 +3343,13 @@ fn render_log_record_line(
     if let Some((badge, style)) = display.badge() {
         spans.push(Span::styled(format!("[{badge}] "), style.patch(line_style)));
     }
-    spans.extend(stylize_log_body(
+    spans.extend(stylize_log_body_with_change(
         &rec.line,
         line_style,
         rec.stream,
         report_state,
         labeled_version_mode,
+        rec.report_version_change,
     ));
     Line::from(spans)
 }
@@ -3729,6 +3833,7 @@ enum ReportStyleKind {
     Recovery,
     UpdateDetails,
     StatusOnly,
+    OperationResults,
     OperationItems,
 }
 
@@ -3739,6 +3844,7 @@ enum ReportHighlightState {
     Active(ReportStyleKind),
 }
 
+#[cfg(test)]
 fn stylize_log_body(
     line: &str,
     base_style: Style,
@@ -3746,11 +3852,31 @@ fn stylize_log_body(
     report_state: ReportHighlightState,
     labeled_version_mode: LabeledVersionColorMode,
 ) -> Vec<Span<'static>> {
+    stylize_log_body_with_change(
+        line,
+        base_style,
+        stream,
+        report_state,
+        labeled_version_mode,
+        None,
+    )
+}
+
+/// `report_version_change` is the producer's trusted comparison of the full
+/// before/after values; `None` (legacy/unstructured rows) falls back to inference.
+fn stylize_log_body_with_change(
+    line: &str,
+    base_style: Style,
+    stream: LogStream,
+    report_state: ReportHighlightState,
+    labeled_version_mode: LabeledVersionColorMode,
+    report_version_change: Option<bool>,
+) -> Vec<Span<'static>> {
     if stream == LogStream::Meta {
         if let Some(spans) = stylize_report_note_line(line, base_style) {
             return spans;
         }
-        if let Some(spans) = stylize_box_table_row(line, base_style) {
+        if let Some(spans) = stylize_box_table_row(line, base_style, report_version_change) {
             return spans;
         }
         if let ReportHighlightState::AwaitingHeader(expected_kind) = report_state {
@@ -3763,7 +3889,7 @@ fn stylize_log_body(
             }
         }
         if let ReportHighlightState::Active(kind) = report_state {
-            if let Some(spans) = stylize_report_row(line, base_style, kind) {
+            if let Some(spans) = stylize_report_row(line, base_style, kind, report_version_change) {
                 return spans;
             }
         }
@@ -4057,15 +4183,16 @@ fn is_obvious_version_token(token: &str) -> bool {
 
 fn stylize_report_header(line: &str, base_style: Style) -> Option<Vec<Span<'static>>> {
     let kind = parse_report_header_kind(line)?;
-    stylize_report_table_columns(line, base_style, kind, true)
+    stylize_report_table_columns(line, base_style, kind, true, None)
 }
 
 fn stylize_report_row(
     line: &str,
     base_style: Style,
     kind: ReportStyleKind,
+    report_version_change: Option<bool>,
 ) -> Option<Vec<Span<'static>>> {
-    stylize_report_table_columns(line, base_style, kind, false)
+    stylize_report_table_columns(line, base_style, kind, false, report_version_change)
 }
 
 fn stylize_report_table_columns(
@@ -4073,6 +4200,7 @@ fn stylize_report_table_columns(
     base_style: Style,
     kind: ReportStyleKind,
     header: bool,
+    report_version_change: Option<bool>,
 ) -> Option<Vec<Span<'static>>> {
     let layout = report_table_layout(line, kind, header)?;
     let columns = extract_report_columns(line, layout.column_count)?;
@@ -4081,13 +4209,14 @@ fn stylize_report_table_columns(
     let value_change = !header
         && layout
             .before_after_cols
-            .map(|(before_col, after_col)| {
-                should_highlight_before_after_values(
-                    columns[before_col].trim(),
-                    columns[after_col].trim(),
-                )
-            })
-            .unwrap_or(false);
+            .is_some_and(|(before_col, after_col)| {
+                report_version_change.unwrap_or_else(|| {
+                    should_highlight_before_after_values(
+                        columns[before_col].trim(),
+                        columns[after_col].trim(),
+                    )
+                })
+            });
     let status_style = layout.status_col.and_then(|idx| {
         report_tail_style(kind, columns[idx].trim()).map(|style| (idx, style.patch(base_style)))
     });
@@ -4219,6 +4348,27 @@ fn report_table_layout(
                 status_col: Some(3),
             })
         }
+        ReportStyleKind::OperationResults => {
+            let columns = extract_report_columns(line, 4)?;
+            if header {
+                if (
+                    columns[0].trim(),
+                    columns[1].trim(),
+                    columns[2].trim(),
+                    columns[3].trim(),
+                ) != ("Subject", "Before", "After", "Outcome")
+                {
+                    return None;
+                }
+            } else {
+                report_tail_style(kind, columns[3].trim())?;
+            }
+            Some(ReportTableLayout {
+                column_count: 4,
+                before_after_cols: Some((1, 2)),
+                status_col: Some(3),
+            })
+        }
         ReportStyleKind::OperationItems => {
             let columns = extract_report_columns(line, 5)?;
             if header {
@@ -4270,12 +4420,16 @@ fn report_item_style(role: super::ReportItemRole) -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-fn stylize_box_table_row(line: &str, base_style: Style) -> Option<Vec<Span<'static>>> {
+fn stylize_box_table_row(
+    line: &str,
+    base_style: Style,
+    report_version_change: Option<bool>,
+) -> Option<Vec<Span<'static>>> {
     if !line.trim_start().starts_with('│') {
         return None;
     }
     let cells = box_table_cells(line)?;
-    let mut cell_styles = box_table_value_column_styles(&cells);
+    let mut cell_styles = box_table_value_column_styles(&cells, report_version_change);
     cell_styles.extend(box_table_status_column_styles(&cells));
     if cells.len() == super::ACTION_REPORT_BOX_COLUMNS
         && is_report_box_status_cell(cells[6].trim())
@@ -4312,7 +4466,10 @@ fn stylize_box_table_row(line: &str, base_style: Style) -> Option<Vec<Span<'stat
     Some(spans)
 }
 
-fn box_table_value_column_styles(cells: &[&str]) -> Vec<(usize, Style)> {
+fn box_table_value_column_styles(
+    cells: &[&str],
+    report_version_change: Option<bool>,
+) -> Vec<(usize, Style)> {
     let before_idx = match cells.len() {
         7 => 3,
         super::ACTION_REPORT_BOX_COLUMNS => 4,
@@ -4331,8 +4488,9 @@ fn box_table_value_column_styles(cells: &[&str]) -> Vec<(usize, Style)> {
     let after_present = !after.is_empty() && after != "-";
     if before_present
         && after_present
-        && before != after
-        && should_highlight_before_after_values(before, after)
+        && report_version_change.unwrap_or_else(|| {
+            before != after && should_highlight_before_after_values(before, after)
+        })
     {
         return vec![
             (
@@ -4518,6 +4676,7 @@ fn parse_report_header_kind(line: &str) -> Option<ReportStyleKind> {
             ("Package", "Before", "After", "Outcome") => Some(ReportStyleKind::Standard),
             ("Task", "Severity", "Issue", "Action") => Some(ReportStyleKind::StatusOnly),
             ("Item", "Before", "After", "Result") => Some(ReportStyleKind::Recovery),
+            ("Subject", "Before", "After", "Outcome") => Some(ReportStyleKind::OperationResults),
             (_, _, _, "Outcome" | "Result") => Some(ReportStyleKind::StatusOnly),
             _ => None,
         } {
@@ -4557,7 +4716,9 @@ fn report_tail_style(kind: ReportStyleKind, trimmed: &str) -> Option<Style> {
             report_outcome_style(trimmed)
         }
         ReportStyleKind::UpdateDetails => None,
-        ReportStyleKind::StatusOnly => report_status_only_tail_style(trimmed),
+        ReportStyleKind::StatusOnly | ReportStyleKind::OperationResults => {
+            report_status_only_tail_style(trimmed)
+        }
     }
 }
 
@@ -4876,6 +5037,10 @@ fn render_help_lines() -> Vec<Line<'static>> {
             "open task/run log (Less: q returns, F follows, Ctrl+C returns; tail: Ctrl+C)",
         ),
         help_entry(&["r"], "rename this run"),
+        help_entry(
+            &["y", "Y", "i"],
+            "copy run name / UUID / name+UUID+inspect command (OSC 52 request)",
+        ),
         help_entry(&["?"], "toggle this help overlay"),
         help_entry(&["Esc"], "close help, search, or prompt editor"),
         Line::from(""),
@@ -5067,6 +5232,16 @@ fn service_review_geometry(root: Rect) -> ServiceReviewGeometry {
     ServiceReviewGeometry { area, inner, list }
 }
 
+/// Concise, fixed scanner reason shown beside a service and for the highlighted row.
+fn service_reason_label(reason: ServiceRestartReason) -> &'static str {
+    match reason {
+        ServiceRestartReason::Both => "deleted file + missing bus name",
+        ServiceRestartReason::DeletedExecutableMapping => "deleted executable file",
+        ServiceRestartReason::MissingBusName => "missing system bus name",
+        ServiceRestartReason::Unspecified => "reported by checkservices",
+    }
+}
+
 fn service_review_lines(
     review: &ServiceReviewState,
     width: usize,
@@ -5088,7 +5263,13 @@ fn service_review_lines(
         )),
         Line::from(Span::styled(
             fit_display_width(
-                "Reasons: updated files in use, or a missing system bus registration.",
+                &format!(
+                    "Reason: {}",
+                    review
+                        .reasons
+                        .get(review.cursor)
+                        .map_or("unknown", |reason| service_reason_label(*reason))
+                ),
                 width,
             ),
             Style::default().fg(Color::Gray),
@@ -5126,8 +5307,17 @@ fn service_review_lines(
         if index == review.cursor {
             style = style.add_modifier(Modifier::REVERSED);
         }
+        // The reason follows the name when it fits; the highlighted row's
+        // reason is always available in the header line above the list.
+        let head = format!("{pointer} {mark} {}", review.labels[index]);
+        let full = format!("{head}  {}", service_reason_label(review.reasons[index]));
+        let text = if UnicodeWidthStr::width(full.as_str()) <= width {
+            full
+        } else {
+            head
+        };
         lines.push(Line::from(Span::styled(
-            fit_display_width(&format!("{pointer} {mark} {}", review.labels[index]), width),
+            fit_display_width(&text, width),
             style,
         )));
     }

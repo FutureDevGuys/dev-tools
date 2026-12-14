@@ -1372,6 +1372,74 @@ fn fit_visible_truncates_ansi_cells_without_escape_fragments() {
 }
 
 #[test]
+fn format_table_row_condenses_long_version_pair_to_distinct_segments() {
+    let (text, notes) = format_table_row(&[
+        TableCell {
+            text: "1:2026.12.10.1.878bda3-1",
+            width: 16,
+            color: None,
+            overflow_label: Some("before"),
+        },
+        TableCell {
+            text: "1:2026.12.10.2.bbb5732-1",
+            width: 16,
+            color: None,
+            overflow_label: Some("after"),
+        },
+    ]);
+    assert_eq!(text, "….10.1.878bda3-1  ….10.2.bbb5732-1");
+    assert_eq!(
+        notes,
+        vec![
+            "full before: 1:2026.12.10.1.878bda3-1",
+            "full after: 1:2026.12.10.2.bbb5732-1"
+        ]
+    );
+    // The dashboard reparses displayed cells, so condensed values must still classify as a change.
+    assert!(crate::ui::report_values_are_version_change(
+        "….10.1.878bda3-1",
+        "….10.2.bbb5732-1"
+    ));
+}
+
+#[test]
+fn fit_version_pair_keeps_middle_only_change_and_records_full_annotations() {
+    let before = "12345678900".to_string() + "1234567890";
+    let after = "12345678909".to_string() + "1234567890";
+    let ((b, bt), (a, at)) = fit_version_pair(&before, &after, 12, 12);
+    assert_eq!((b.as_str(), a.as_str()), ("…7890012345…", "…7890912345…"));
+    assert!(bt && at);
+
+    let before = "1.0.0 (2.0.0 available)";
+    let after = "1.0.1 (2.0.0 available)";
+    let (cells, notes) = format_table_row(&[
+        TableCell {
+            text: before,
+            width: 8,
+            color: None,
+            overflow_label: Some("before"),
+        },
+        TableCell {
+            text: after,
+            width: 8,
+            color: None,
+            overflow_label: Some("after"),
+        },
+    ]);
+    assert_eq!(
+        cells.split_whitespace().collect::<Vec<_>>(),
+        ["1.0.0", "1.0.1"]
+    );
+    assert_eq!(
+        notes,
+        [
+            format!("full before: {before}"),
+            format!("full after: {after}")
+        ]
+    );
+}
+
+#[test]
 fn format_table_row_strips_ansi_from_cells_and_overflow_notes() {
     let (text, notes) = format_table_row(&[
         TableCell {
@@ -4274,33 +4342,51 @@ fn builtin_package_manager_catalog_patterns_extract_versions() {
         assert_eq!(row.after.as_deref(), after, "{id} after");
     }
 
-    let yay = command_for("yay");
     assert!(
-        yay.pre_commands.iter().any(|cmd| {
-            cmd.program == "/bin/sh"
-                && cmd
-                    .args
-                    .iter()
-                    .any(|arg| arg.contains("/var/lib/pacman/db.lck"))
-        }),
-        "yay should preflight the pacman database lock before invoking yay"
+        command_for("yay").pre_commands.is_empty(),
+        "Yay's lock check must not need a shell"
     );
-    let sections = build_command_report_sections_for_command(
-        &yay,
-        "pacman database lock /var/lib/pacman/db.lck is present\n",
-    );
-    let section = sections
-        .iter()
-        .find(|section| section.key == "package_recovery")
-        .unwrap_or_else(|| panic!("missing package recovery section: {sections:?}"));
-    assert_eq!(section.rows.len(), 1, "yay lock rows: {sections:?}");
-    let row = &section.rows[0];
-    assert_eq!(row.name, "/var/lib/pacman/db.lck");
-    assert_eq!(row.status, TaskReportStatus::Blocked);
-    assert_eq!(
-        row.note.as_deref(),
-        Some("pacman database lock is present; verify no package manager is running before clearing stale locks")
-    );
+}
+
+#[test]
+fn held_upgrades_keep_distinct_diagnostics_and_never_consume_actual_errors() {
+    let hold = "warning: driver-one: ignoring package upgrade (1:2.3-4 => 1:3.0-1)";
+    let second = "warning: driver-two: ignoring package upgrade (1-1 => 2-1)";
+    let pgp = "==> WARNING: Skipping verification of source file PGP signatures.";
+    let failure = "==> ERROR: One or more PGP signatures could not be verified!";
+    let single = command_diagnostic_rows(hold);
+    assert_eq!(single[0].note.as_deref(), Some(hold));
+    for messages in [[hold, second, pgp, failure], [failure, pgp, second, hold]] {
+        let output = messages.join("\n");
+        let rows = command_diagnostic_rows(&output);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].name, "error");
+        assert_eq!(rows[0].note.as_deref(), Some(failure));
+        assert!(rows
+            .iter()
+            .any(|row| row.name == "warning" && row.note.as_deref() == Some(pgp)));
+        assert!(rows
+            .iter()
+            .any(|row| row.name == "warning"
+                && row.note.as_deref().unwrap().contains("2 occurrences")));
+        assert_eq!(
+            YayAttemptEvidence::read(&output)
+                .holds
+                .into_keys()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["driver-one".into(), "driver-two".into()])
+        );
+    }
+    for unrelated in [
+        "warning: driver: ignoring package upgrade (1 => 2) failed",
+        "warning: driver: ignoring package upgrade (invalid)",
+        "warning: user message: ignoring package upgrade (1 => 2)",
+        "warning: driver: error ignoring package upgrade (1 => 2)",
+    ] {
+        let rows = command_diagnostic_rows(&format!("{hold}\n{unrelated}"));
+        assert_eq!(rows.len(), 2, "{unrelated}");
+        assert_eq!(rows[1].note.as_deref(), Some(unrelated));
+    }
 }
 
 #[test]
@@ -5599,6 +5685,7 @@ fn run_artifact_records_runtime_log_viewer_failure_advisory() {
     let run_log = Arc::new(RunLogSink::new(temp.path(), false).unwrap());
     run_log
         .write_raw(&LogRecord {
+            report_version_change: None,
             ts_unix_ms: 1,
             task_id: "runtime".to_string(),
             level: LogLevel::Warn,
@@ -5819,6 +5906,7 @@ fn structured_failure_evidence_is_bounded_while_task_log_retains_full_output() {
     let full_output = format!("classified failure: {}", "x".repeat(4_096));
     run_log
         .write_record(&LogRecord {
+            report_version_change: None,
             ts_unix_ms: 1,
             task_id: "fixture".to_string(),
             level: LogLevel::Error,
@@ -5925,6 +6013,7 @@ fn namespaced_task_ids_write_flat_owner_only_artifact_names() {
     let temp = TempDir::new().unwrap();
     let run_log = RunLogSink::new(temp.path(), false).unwrap();
     let record = LogRecord {
+        report_version_change: None,
         ts_unix_ms: 1,
         task_id: "syscfg/example-tool".to_string(),
         level: LogLevel::Info,
@@ -5957,6 +6046,7 @@ fn run_scoped_log_journal_records_have_no_task_identity_or_task_artifact() {
     let temp = TempDir::new().unwrap();
     let run_log = RunLogSink::new(temp.path(), false).unwrap();
     let record = LogRecord {
+        report_version_change: None,
         ts_unix_ms: 1,
         task_id: RUN_LOG_SCOPE.to_string(),
         level: LogLevel::Info,
