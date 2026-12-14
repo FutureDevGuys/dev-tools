@@ -1221,6 +1221,7 @@ mod tests {
         let root = TempDir::new().unwrap();
         let sink = RunLogSink::new(root.path(), true).unwrap();
         let rec = LogRecord {
+            report_version_change: None,
             ts_unix_ms: 1_234,
             task_id: "demo".to_string(),
             level: LogLevel::Info,
@@ -1293,6 +1294,7 @@ mod tests {
     #[test]
     fn human_logs_use_minimal_prompt_and_system_badges() {
         let prompt = LogRecord {
+            report_version_change: None,
             ts_unix_ms: 1_234,
             task_id: "yay".to_string(),
             level: LogLevel::Info,
@@ -1300,6 +1302,7 @@ mod tests {
             line: "==> Packages to exclude:".to_string(),
         };
         let system = LogRecord {
+            report_version_change: None,
             ts_unix_ms: 1_235,
             task_id: "runtime".to_string(),
             level: LogLevel::Info,
@@ -1307,6 +1310,7 @@ mod tests {
             line: "sudo session keepalive started".to_string(),
         };
         let plain = LogRecord {
+            report_version_change: None,
             ts_unix_ms: 1_236,
             task_id: "yay".to_string(),
             level: LogLevel::Info,

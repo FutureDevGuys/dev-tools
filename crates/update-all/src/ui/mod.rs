@@ -583,6 +583,36 @@ pub struct LogRecord {
     pub level: LogLevel,
     pub stream: LogStream,
     pub line: String,
+    /// Authoritative version comparison for this report row before width fitting.
+    /// Unstructured output has no report presentation (None).
+    pub report_version_change: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceRestartCandidate {
+    pub unit: String,
+    pub reason: ServiceRestartReason,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceRestartReason {
+    DeletedExecutableMapping,
+    MissingBusName,
+    Both,
+    Unspecified,
+}
+
+impl ServiceRestartReason {
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Both => "using code from a deleted file; expected name missing on the system bus",
+            Self::DeletedExecutableMapping => {
+                "using code from a deleted file (often replaced during an upgrade)"
+            }
+            Self::MissingBusName => "expected name missing on the system bus",
+            Self::Unspecified => "reported by checkservices",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -636,7 +666,7 @@ pub enum DashboardEvent {
     /// replies exactly once with the chosen subset; an empty reply declines.
     ServiceRestartRequested {
         id: String,
-        units: Vec<String>,
+        units: Vec<ServiceRestartCandidate>,
         reply: Sender<Vec<String>>,
     },
     UiSuspendRequested {
@@ -813,11 +843,11 @@ pub(crate) fn report_values_are_version_change(before: &str, after: &str) -> boo
         && before != "-"
         && after != "-"
         && before_cmp != after_cmp
-        && report_value_contains_version_token(before)
-        && report_value_contains_version_token(after)
+        && report_value_contains_version_token(before_cmp)
+        && report_value_contains_version_token(after_cmp)
 }
 
-fn report_value_for_change_compare(value: &str) -> &str {
+pub(crate) fn report_value_for_change_compare(value: &str) -> &str {
     let value = value.trim();
     if let Some(base) = value_without_trailing_parenthetical_note(value) {
         return base;
@@ -866,7 +896,8 @@ pub(crate) fn report_is_obvious_version_token(token: &str) -> bool {
         return false;
     }
     let first = trimmed.chars().next().unwrap_or_default();
-    if !(first.is_ascii_digit()
+    if !(first == '…'
+        || first.is_ascii_digit()
         || (first == 'v'
             && trimmed
                 .chars()
@@ -879,7 +910,7 @@ pub(crate) fn report_is_obvious_version_token(token: &str) -> bool {
 }
 
 pub(crate) fn report_is_version_token_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ':' | '+' | '~')
+    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ':' | '+' | '~' | '…')
 }
 
 fn double_space_boundaries(line: &str) -> Vec<(usize, usize)> {

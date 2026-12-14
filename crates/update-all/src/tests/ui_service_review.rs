@@ -25,9 +25,24 @@ fn units(count: usize) -> Vec<String> {
         .collect()
 }
 
+fn candidates(names: Vec<String>) -> Vec<ServiceRestartCandidate> {
+    use crate::ui::ServiceRestartReason::{
+        Both, DeletedExecutableMapping, MissingBusName, Unspecified,
+    };
+    let reasons = [MissingBusName, DeletedExecutableMapping, Both, Unspecified];
+    names
+        .into_iter()
+        .enumerate()
+        .map(|(index, unit)| ServiceRestartCandidate {
+            unit,
+            reason: reasons[index % reasons.len()],
+        })
+        .collect()
+}
+
 fn open(model: &mut Model, units: Vec<String>) -> Receiver<Vec<String>> {
     let (reply, answer) = mpsc::channel();
-    model.open_service_review(TASK.into(), units, reply);
+    model.open_service_review(TASK.into(), candidates(units), reply);
     answer
 }
 
@@ -94,7 +109,19 @@ fn service_review_defaults_to_restarting_nothing() {
     let text = rendered_text(&model);
     assert!(text.contains("Restart services?"), "{text}");
     assert!(text.contains("Selected 0 of 3"), "{text}");
-    assert!(text.contains("missing system bus registration"), "{text}");
+    assert!(text.contains("Reason: missing system bus name"), "{text}");
+    assert!(
+        text.contains("[ ] unit-00.service  missing system bus name"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[ ] unit-01.service  deleted executable file"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[ ] unit-02.service  deleted file + missing bus name"),
+        "{text}"
+    );
     assert!(text.contains("[ ] unit-00.service"), "{text}");
     assert!(!text.contains("[x]"), "{text}");
 
@@ -641,6 +668,7 @@ fn transport_delivers_review_for_unregistered_task_alongside_logs() {
     let (reply, answer) = mpsc::channel();
     sender
         .send(DashboardEvent::LogLine(LogRecord {
+            report_version_change: None,
             ts_unix_ms: 1,
             task_id: TASK.into(),
             level: LogLevel::Info,
@@ -651,7 +679,7 @@ fn transport_delivers_review_for_unregistered_task_alongside_logs() {
     sender
         .send(DashboardEvent::ServiceRestartRequested {
             id: TASK.into(),
-            units: units(2),
+            units: candidates(units(2)),
             reply,
         })
         .unwrap();
@@ -685,7 +713,7 @@ fn transport_delivers_review_for_unregistered_task_alongside_logs() {
     sender
         .send(DashboardEvent::ServiceRestartRequested {
             id: TASK.into(),
-            units: units(1),
+            units: candidates(units(1)),
             reply,
         })
         .unwrap();
@@ -715,7 +743,7 @@ fn plain_frontend_declines_service_restart_requests() {
     sender
         .send(DashboardEvent::ServiceRestartRequested {
             id: TASK.into(),
-            units: units(2),
+            units: candidates(units(2)),
             reply,
         })
         .unwrap();

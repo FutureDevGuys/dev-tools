@@ -3,6 +3,7 @@ use tempfile::TempDir;
 
 fn display_record(task_id: &str, line: impl Into<String>) -> DashboardEvent {
     DashboardEvent::LogLine(LogRecord {
+        report_version_change: None,
         ts_unix_ms: 0,
         task_id: task_id.to_string(),
         level: LogLevel::Info,

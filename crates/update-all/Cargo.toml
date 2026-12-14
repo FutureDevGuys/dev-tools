@@ -45,6 +45,9 @@ serde_jcs = "0.2"
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "0.31", default-features = false, features = ["process", "signal"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+vt100 = "0.16"
+
 [features]
 default = ["tui"]
 # Test builds can NEVER issue a native restart. Do not distribute these builds.

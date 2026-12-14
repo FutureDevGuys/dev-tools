@@ -537,6 +537,7 @@ impl DashboardSender {
                 log.emit_write_warning_once(&err);
             }
             let rec = LogRecord {
+                report_version_change: None,
                 ts_unix_ms: now_unix_ms(),
                 task_id: RUN_LOG_SCOPE.to_string(),
                 level: LogLevel::Warn,
@@ -594,7 +595,9 @@ fn journal_dashboard_event(log: &RunLogSink, event: &DashboardEvent) -> Result<(
             serde_json::json!({"enabled": enabled}),
         ),
         DashboardEvent::ServiceRestartRequested { id, units, .. } => log.write_event(
-            "service_restart_requested", Some(id), serde_json::json!({"units": units}),
+            "service_restart_requested",
+            Some(id),
+            serde_json::json!({"units": units.iter().map(|entry| entry.unit.as_str()).collect::<Vec<_>>()}),
         ),
         DashboardEvent::PromptRequested {
             id,
@@ -1163,6 +1166,7 @@ impl SyncContext {
             };
             let level = classify_stream_level(kind, &line);
             let raw = LogRecord {
+                report_version_change: None,
                 ts_unix_ms: now_unix_ms(),
                 task_id: task_for_logs.clone(),
                 level,
@@ -1178,6 +1182,7 @@ impl SyncContext {
                 return;
             };
             let rec = LogRecord {
+                report_version_change: None,
                 ts_unix_ms: now_unix_ms(),
                 task_id: task_for_logs.clone(),
                 level,
@@ -1235,7 +1240,12 @@ impl SyncContext {
             level,
             stream,
             &line,
+            None,
         );
+    }
+
+    fn log_report_line(&self, task_id: &str, line: RenderedReportLine) {
+        emit_report_line(self.event_tx.as_ref(), self.run_log.as_ref(), task_id, line);
     }
 
     pub fn set_task_state(&self, task_id: &str, state: TaskState, detail: Option<String>) {
@@ -1305,6 +1315,7 @@ impl SyncContext {
         let run_log = self.run_log.clone();
         Some(Arc::new(move |msg: String| {
             let rec = LogRecord {
+                report_version_change: None,
                 ts_unix_ms: now_unix_ms(),
                 task_id: task_id.to_string(),
                 level: LogLevel::Info,
@@ -3884,6 +3895,32 @@ fn run_command_execution(
     }
 }
 
+fn yay_lock_blocker(label: &str) -> Option<TaskResult> {
+    let lock = std::env::var_os("UPDATE_ALL_PACMAN_DB_LOCK")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/pacman/db.lck"));
+    let path = sanitize_report_cell_text(&lock.to_string_lossy());
+    let detail = match fs::symlink_metadata(&lock) {
+        Ok(_) => format!("pacman database lock {path} is present"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => format!("cannot check pacman database lock {path}: {e}"),
+    };
+    let mut result = TaskResult::failed(label, detail);
+    result.report_sections.push(TaskReportSection {
+        key: package_recovery_section_key().into(),
+        title: package_recovery_section_title().into(),
+        rows: vec![TaskReportRow {
+            name: path,
+            status: TaskReportStatus::Blocked,
+            before: None,
+            after: None,
+            note: Some("Yay not started; check the pacman lock and any active package manager before retrying".into()),
+        }],
+    });
+    Some(result)
+}
+
 fn run_command_task(ctx: &SyncContext, spec: &TaskSpec, cmd: &CommandTask) -> Result<TaskResult> {
     let mut command = cmd.clone();
     if ctx.updater_config.privilege_mode != PrivilegeMode::PromptTty {
@@ -3896,6 +3933,12 @@ fn run_command_task(ctx: &SyncContext, spec: &TaskSpec, cmd: &CommandTask) -> Re
         command = resolved;
         if let Some(result) = command_privilege_admission(ctx, spec, &command)? {
             return Ok(result);
+        }
+    }
+    if ctx.host_os == HostOs::Linux && spec.id == "builtin/yay" {
+        ctx.check_command_admission(&spec.id)?;
+        if let Some(blocked) = yay_lock_blocker(&spec.label) {
+            return Ok(blocked);
         }
     }
     let mut authority_outcome: Option<package_authority::PackageAuthorityOutcome> = None;
@@ -4411,7 +4454,12 @@ fn run_command_task_inner(
             LogStream::Meta,
             format!("output indicated failure: {output_failure}"),
         );
-        mark_unconfirmed_command_report_sections(&cmd, &mut report_sections, &primary_report_input);
+        reconcile_yay_transaction_report(
+            &cmd,
+            &mut report_sections,
+            &primary_report_input,
+            UnconfirmedYayRows::Block,
+        );
         let mut result = TaskResult::failed(spec.label.clone(), detail);
         result.report_sections = report_sections;
         apply_structured_command_result(&mut result, &out);
@@ -4419,6 +4467,12 @@ fn run_command_task_inner(
         return Ok(result);
     }
 
+    reconcile_yay_transaction_report(
+        &cmd,
+        &mut report_sections,
+        &primary_report_input,
+        UnconfirmedYayRows::Preserve,
+    );
     let mut result = TaskResult::completed(spec.label.clone());
     result.details.extend(
         cmd.success_details
@@ -4721,6 +4775,8 @@ fn command_diagnostic_report_section(output: &str) -> Option<TaskReportSection> 
     })
 }
 
+const HELD_UPGRADE_SAMPLE: &str = "pacman-ignored-package-upgrade";
+
 fn command_diagnostic_rows(output: &str) -> Vec<TaskReportRow> {
     let mut samples = Vec::<CommandDiagnosticSample>::new();
     let mut omitted = 0usize;
@@ -4765,7 +4821,9 @@ fn command_diagnostic_rows(output: &str) -> Vec<TaskReportRow> {
         .into_iter()
         .take(limit)
         .map(|sample| {
-            let note = if sample.count > 1 {
+            let note = if sample.count > 1 && sample.key == HELD_UPGRADE_SAMPLE {
+                format!("Package upgrades ignored ({} occurrences); see the complete task log for packages and versions", sample.count)
+            } else if sample.count > 1 {
                 format!("{} ({} occurrences)", sample.text, sample.count)
             } else {
                 sample.text
@@ -4824,10 +4882,17 @@ fn command_diagnostic_sample(line: &str) -> Option<(&'static str, NormalizedComm
         ));
     }
     if command_diagnostic_kind(&lower) == Some("warning") {
+        let key = if lower.starts_with("warning: ")
+            && parse_ignored_yay_upgrade_package_line(&lower).is_some()
+        {
+            HELD_UPGRADE_SAMPLE.to_string()
+        } else {
+            lower
+        };
         return Some((
             "warning",
             NormalizedCommandDiagnostic {
-                key: lower,
+                key,
                 text: trimmed.to_string(),
             },
         ));
@@ -4949,7 +5014,7 @@ fn build_failed_command_report_sections_for_command(
     output: &str,
 ) -> Vec<TaskReportSection> {
     let mut sections = build_command_report_sections_for_command(cmd, output);
-    mark_unconfirmed_command_report_sections(cmd, &mut sections, output);
+    reconcile_yay_transaction_report(cmd, &mut sections, output, UnconfirmedYayRows::Block);
     for section in &mut sections {
         for row in &mut section.rows {
             if row.status == TaskReportStatus::Refreshed
@@ -4964,18 +5029,42 @@ fn build_failed_command_report_sections_for_command(
     sections
 }
 
-fn build_recovered_command_report_sections_for_command(
+fn build_retried_command_report_sections_for_command(
     cmd: &CommandTask,
     original_output: &str,
     resumed_output: &str,
+    retry_exclusions: &[String],
+    retry_outcome: UnconfirmedYayRows,
 ) -> Vec<TaskReportSection> {
     if !matches!(cmd.report_parser, Some(BuiltinReportParser::Yay)) {
-        return build_command_report_sections_for_command(cmd, resumed_output);
+        return match retry_outcome {
+            UnconfirmedYayRows::Preserve => {
+                build_command_report_sections_for_command(cmd, resumed_output)
+            }
+            UnconfirmedYayRows::Block => build_failed_command_report_sections_for_command(
+                cmd,
+                &join_command_outputs(original_output, resumed_output),
+            ),
+        };
     }
-    let combined_output = join_command_outputs(original_output, resumed_output);
     let mut sections = build_command_report_sections_for_command(cmd, original_output);
-    mark_unconfirmed_command_report_sections(cmd, &mut sections, &combined_output);
-    let resumed_sections = build_command_report_sections_for_command(cmd, resumed_output);
+    let original = YayAttemptEvidence::read(original_output);
+    let retry = YayAttemptEvidence::read(resumed_output);
+    apply_yay_attempt_evidence(
+        &mut sections,
+        &original,
+        Some(&retry),
+        retry_exclusions,
+        UnconfirmedYayRows::Block,
+    );
+    let mut resumed_sections = build_command_report_sections_for_command(cmd, resumed_output);
+    apply_yay_attempt_evidence(
+        &mut resumed_sections,
+        &retry,
+        None,
+        retry_exclusions,
+        retry_outcome,
+    );
     merge_resumed_yay_report_sections(&mut sections, resumed_sections);
     sections
 }
@@ -4994,8 +5083,12 @@ fn merge_resumed_yay_report_sections(
                     .iter_mut()
                     .find(|existing| existing.name == row.name)
                 {
-                    merge_report_row_values(&mut row, existing);
-                    reconcile_merged_report_row_status(&mut row);
+                    // The latest Yay proposal is a distinct observation. Never fill its
+                    // missing version from an earlier attempt for the same package.
+                    if section.key != "yay_packages" {
+                        merge_report_row_values(&mut row, existing);
+                        reconcile_merged_report_row_status(&mut row);
+                    }
                     *existing = row;
                 } else {
                     section.rows.push(row);
@@ -5003,6 +5096,20 @@ fn merge_resumed_yay_report_sections(
             }
         } else {
             sections.push(incoming_section);
+        }
+    }
+    for section in sections.iter_mut().filter(|s| s.key == "yay_packages") {
+        let placeholder = |row: &TaskReportRow| {
+            row.name == "yay"
+                && matches!(
+                    row.status,
+                    TaskReportStatus::Info | TaskReportStatus::Unchanged
+                )
+                && row.before.as_deref() == Some("-")
+                && row.after.as_deref() == Some("-")
+        };
+        if section.rows.iter().any(|row| !placeholder(row)) {
+            section.rows.retain(|row| !placeholder(row));
         }
     }
 }
@@ -5021,17 +5128,65 @@ fn merge_report_sections(sections: &mut Vec<TaskReportSection>, incoming: Vec<Ta
     }
 }
 
-fn mark_unconfirmed_command_report_sections(
+enum UnconfirmedYayRows {
+    Preserve,
+    Block,
+}
+
+struct YayAttemptEvidence {
+    confirmed: BTreeSet<String>,
+    holds: BTreeMap<String, BTreeSet<(String, String)>>,
+}
+
+impl YayAttemptEvidence {
+    fn read(output: &str) -> Self {
+        let mut holds = BTreeMap::<String, BTreeSet<(String, String)>>::new();
+        for (package, before, after) in strip_ansi(output)
+            .replace('\r', "\n")
+            .lines()
+            .filter_map(parse_ignored_yay_upgrade_package_line)
+        {
+            holds
+                .entry(package.to_owned())
+                .or_default()
+                .insert((before.to_owned(), after.to_owned()));
+        }
+        Self {
+            confirmed: confirmed_pacman_transaction_packages(output),
+            holds,
+        }
+    }
+
+    fn held(&self, package: &str, row: &TaskReportRow) -> bool {
+        let pair = row.before.as_deref().zip(row.after.as_deref());
+        self.holds.get(package).is_some_and(|holds| {
+            holds
+                .iter()
+                .any(|(before, after)| pair == Some((before.as_str(), after.as_str())))
+        })
+    }
+}
+
+fn reconcile_yay_transaction_report(
     cmd: &CommandTask,
     sections: &mut [TaskReportSection],
     output: &str,
+    unconfirmed: UnconfirmedYayRows,
 ) {
     if !matches!(cmd.report_parser, Some(BuiltinReportParser::Yay)) {
         return;
     }
+    let evidence = YayAttemptEvidence::read(output);
+    apply_yay_attempt_evidence(sections, &evidence, None, &[], unconfirmed);
+}
 
-    let confirmed_packages = confirmed_pacman_transaction_packages(output);
-    let ignored_packages = ignored_yay_upgrade_packages(output);
+fn apply_yay_attempt_evidence(
+    sections: &mut [TaskReportSection],
+    attempt: &YayAttemptEvidence,
+    later_attempt: Option<&YayAttemptEvidence>,
+    retry_exclusions: &[String],
+    unconfirmed: UnconfirmedYayRows,
+) {
     for section in sections {
         if section.key != "yay_packages" {
             continue;
@@ -5039,19 +5194,33 @@ fn mark_unconfirmed_command_report_sections(
         for row in &mut section.rows {
             if row.status == TaskReportStatus::Updated {
                 let package = report_package_name(&row.name);
-                if confirmed_packages.contains(package.as_str()) {
+                let held_here = attempt.held(&package, row);
+                if !held_here && attempt.confirmed.contains(&package) {
                     continue;
                 }
-                if ignored_packages.contains(package.as_str()) {
+                let excluded = retry_exclusions.contains(&package);
+                if excluded
+                    || held_here
+                    || later_attempt.is_some_and(|later| later.held(&package, row))
+                {
                     row.status = TaskReportStatus::Skipped;
-                    row.note
-                        .get_or_insert_with(|| "excluded from resumed bulk update".to_string());
+                    row.after = None;
+                    row.note.get_or_insert_with(|| {
+                        if excluded {
+                            "excluded from resumed bulk update"
+                        } else {
+                            "upgrade held by the package manager"
+                        }
+                        .to_string()
+                    });
                     continue;
                 }
-                row.status = TaskReportStatus::Blocked;
-                row.note.get_or_insert_with(|| {
-                    "listed before failed transaction; update not confirmed".to_string()
-                });
+                if matches!(unconfirmed, UnconfirmedYayRows::Block) {
+                    row.status = TaskReportStatus::Blocked;
+                    row.note.get_or_insert_with(|| {
+                        "listed before failed transaction; update not confirmed".to_string()
+                    });
+                }
             }
         }
     }
@@ -5080,24 +5249,20 @@ fn parse_pacman_transaction_package_line(line: &str) -> Option<String> {
     looks_like_plain_package_name(package).then_some(package.to_string())
 }
 
-fn ignored_yay_upgrade_packages(output: &str) -> BTreeSet<String> {
-    strip_ansi(output)
-        .replace('\r', "\n")
-        .lines()
-        .filter_map(parse_ignored_yay_upgrade_package_line)
-        .collect()
-}
-
-fn parse_ignored_yay_upgrade_package_line(line: &str) -> Option<String> {
-    let trimmed = strip_log_timestamp_prefix(line.trim())
-        .trim_start_matches("->")
-        .trim();
-    let (package, rest) = trimmed.split_once(':')?;
-    if rest.contains("ignoring package upgrade") && looks_like_plain_package_name(package.trim()) {
-        Some(package.trim().to_string())
-    } else {
-        None
-    }
+fn parse_ignored_yay_upgrade_package_line(line: &str) -> Option<(&str, &str, &str)> {
+    let line = strip_log_timestamp_prefix(line.trim());
+    let message = line
+        .strip_prefix("->")
+        .or_else(|| line.strip_prefix("warning: "))
+        .unwrap_or(line)
+        .trim_start();
+    let (package, versions) = message.split_once(": ignoring package upgrade (")?;
+    let (before, after) = versions.strip_suffix(')')?.split_once(" => ")?;
+    (looks_like_plain_package_name(package)
+        && !package.contains(':')
+        && looks_like_package_version(before)
+        && looks_like_package_version(after))
+    .then_some((package, before, after))
 }
 
 fn strip_log_timestamp_prefix(line: &str) -> &str {
@@ -6962,6 +7127,27 @@ fn try_recover_verified_repository_retirement(
                 &combined,
                 format!("the single approved atomic retry failed: {error}"),
             );
+            if matches!(cmd.report_parser, Some(BuiltinReportParser::Yay)) {
+                let retried = build_retried_command_report_sections_for_command(
+                    cmd,
+                    original_output,
+                    &retry_output,
+                    &[],
+                    UnconfirmedYayRows::Block,
+                );
+                if let Some(yay) = retried
+                    .into_iter()
+                    .find(|section| section.key == "yay_packages")
+                {
+                    if let Some(existing) = result
+                        .report_sections
+                        .iter_mut()
+                        .find(|section| section.key == "yay_packages")
+                    {
+                        *existing = yay;
+                    }
+                }
+            }
             attach_command_output_diagnostics(&mut result, &combined);
             return Ok(Some(result));
         }
@@ -7079,8 +7265,13 @@ fn try_recover_verified_repository_retirement(
         "completed a libalpm-verified atomic repository retirement removing {}",
         format_package_list(&proof.approved_removals)
     ));
-    result.report_sections =
-        build_recovered_command_report_sections_for_command(cmd, original_output, &retry_output);
+    result.report_sections = build_retried_command_report_sections_for_command(
+        cmd,
+        original_output,
+        &retry_output,
+        &[],
+        UnconfirmedYayRows::Preserve,
+    );
     result.report_sections.push(TaskReportSection {
         key: package_recovery_section_key().to_string(),
         title: package_recovery_section_title().to_string(),
@@ -7195,8 +7386,13 @@ fn try_recover_yay_conflict_plan(
                 remediation: "Review the installed owner package(s) and conflicting target package(s), choose the package set to keep, then rerun update-all when the conflict is resolved.".to_string(),
                 blocks_dependents: false,
             });
-            result.report_sections =
-                build_recovered_command_report_sections_for_command(cmd, original_output, &out);
+            result.report_sections = build_retried_command_report_sections_for_command(
+                cmd,
+                original_output,
+                &out,
+                &ignored_targets,
+                UnconfirmedYayRows::Preserve,
+            );
             result.report_sections.push(TaskReportSection {
                 key: package_recovery_section_key().to_string(),
                 title: package_recovery_section_title().to_string(),
@@ -7236,8 +7432,13 @@ fn try_recover_yay_conflict_plan(
                 ),
             );
             let combined_output = join_command_outputs(original_output, &resume_err_output);
-            failed.report_sections =
-                build_failed_command_report_sections_for_command(cmd, &combined_output);
+            failed.report_sections = build_retried_command_report_sections_for_command(
+                cmd,
+                original_output,
+                &resume_err_output,
+                &[],
+                UnconfirmedYayRows::Block,
+            );
             failed.report_sections.push(TaskReportSection {
                 key: package_recovery_section_key().to_string(),
                 title: package_recovery_section_title().to_string(),
@@ -7596,8 +7797,13 @@ fn try_recover_yay_package_plan(
                     blocks_dependents: false,
                 });
             }
-            result.report_sections =
-                build_recovered_command_report_sections_for_command(cmd, original_output, &out);
+            result.report_sections = build_retried_command_report_sections_for_command(
+                cmd,
+                original_output,
+                &out,
+                &ignored_targets,
+                UnconfirmedYayRows::Preserve,
+            );
             result.report_sections.push(TaskReportSection {
                 key: package_recovery_section_key().to_string(),
                 title: package_recovery_section_title().to_string(),
@@ -7668,9 +7874,13 @@ fn try_recover_yay_package_plan(
                 &handled_packages,
             );
             annotate_unresolved_recovery_diagnostics(&mut failed, &unresolved_summaries);
-            let combined_output = join_command_outputs(original_output, &resume_err_output);
-            failed.report_sections =
-                build_failed_command_report_sections_for_command(cmd, &combined_output);
+            failed.report_sections = build_retried_command_report_sections_for_command(
+                cmd,
+                original_output,
+                &resume_err_output,
+                &[],
+                UnconfirmedYayRows::Block,
+            );
             failed.report_sections.push(TaskReportSection {
                 key: package_recovery_section_key().to_string(),
                 title: package_recovery_section_title().to_string(),
@@ -11220,8 +11430,13 @@ fn normalize_report_before_after(
 }
 
 fn report_row_display_values(row: &TaskReportRow) -> (String, String) {
-    let (before, after) =
-        normalize_report_before_after(row.status, row.before.clone(), row.after.clone());
+    let (before, after) = (row.before.clone(), row.after.clone());
+    // Unchanged asserts equality; a refresh alone does not supply a missing observation.
+    let (before, after) = if row.status == TaskReportStatus::Unchanged {
+        normalize_report_before_after(row.status, before, after)
+    } else {
+        (before, after)
+    };
     (
         before.unwrap_or_else(|| "-".to_string()),
         after.unwrap_or_else(|| "-".to_string()),
@@ -12181,7 +12396,7 @@ fn emit_end_of_run_reports_sync(
         ctx.note_verbosity,
     );
     for line in footer_no_color {
-        ctx.log_line("runtime", line.level, LogStream::Meta, line.text);
+        ctx.log_report_line("runtime", line);
     }
 
     if ctx.debug_report {
@@ -12201,7 +12416,7 @@ fn emit_end_of_run_reports_sync(
             ctx.note_verbosity,
             ctx.debug_report,
         ) {
-            ctx.log_line("runtime", line.level, LogStream::Meta, line.text);
+            ctx.log_report_line("runtime", line);
         }
     }
 
@@ -12221,7 +12436,7 @@ fn emit_end_of_run_reports_sync(
         ctx.note_verbosity,
         ctx.debug_report,
     ) {
-        ctx.log_line("runtime", line.level, LogStream::Meta, line.text);
+        ctx.log_report_line("runtime", line);
     }
     for line in render_attention_required(
         summary.iter().map(|(id, result)| (id.as_str(), result)),
@@ -12235,14 +12450,14 @@ fn emit_end_of_run_reports_sync(
         task_categories,
         false,
     ) {
-        ctx.log_line("runtime", line.level, LogStream::Meta, line.text);
+        ctx.log_report_line("runtime", line);
     }
     for line in render_update_details(
         summary.iter().map(|(id, result)| (id.as_str(), result)),
         false,
         ctx.note_verbosity,
     ) {
-        ctx.log_line("runtime", line.level, LogStream::Meta, line.text);
+        ctx.log_report_line("runtime", line);
     }
     for line in render_update_details(
         summary.iter().map(|(id, result)| (id.as_str(), result)),
@@ -12255,7 +12470,7 @@ fn emit_end_of_run_reports_sync(
 
 fn emit_task_report_logs_sync(ctx: &SyncContext, task_id: &str, sections: &[TaskReportSection]) {
     for line in render_task_report_sections(sections, false, ctx.note_verbosity) {
-        ctx.log_line(task_id, line.level, LogStream::Meta, line.text);
+        ctx.log_report_line(task_id, line);
     }
 }
 
@@ -12274,14 +12489,7 @@ fn emit_end_of_run_reports_async_logs<'a>(
         note_verbosity,
         debug_report,
     ) {
-        emit_task_log(
-            event_tx,
-            run_log,
-            "runtime",
-            line.level,
-            LogStream::Meta,
-            line.text,
-        );
+        emit_report_line(Some(event_tx), run_log, "runtime", line);
     }
     if debug_report {
         for line in render_per_task_changes(
@@ -12291,14 +12499,7 @@ fn emit_end_of_run_reports_async_logs<'a>(
             note_verbosity,
             debug_report,
         ) {
-            emit_task_log(
-                event_tx,
-                run_log,
-                "runtime",
-                line.level,
-                LogStream::Meta,
-                line.text,
-            );
+            emit_report_line(Some(event_tx), run_log, "runtime", line);
         }
     }
     for line in render_final_task_overview(
@@ -12308,34 +12509,13 @@ fn emit_end_of_run_reports_async_logs<'a>(
         note_verbosity,
         debug_report,
     ) {
-        emit_task_log(
-            event_tx,
-            run_log,
-            "runtime",
-            line.level,
-            LogStream::Meta,
-            line.text,
-        );
+        emit_report_line(Some(event_tx), run_log, "runtime", line);
     }
     for line in render_attention_required(summary.clone(), task_categories, false) {
-        emit_task_log(
-            event_tx,
-            run_log,
-            "runtime",
-            line.level,
-            LogStream::Meta,
-            line.text,
-        );
+        emit_report_line(Some(event_tx), run_log, "runtime", line);
     }
     for line in render_update_details(summary, false, note_verbosity) {
-        emit_task_log(
-            event_tx,
-            run_log,
-            "runtime",
-            line.level,
-            LogStream::Meta,
-            line.text,
-        );
+        emit_report_line(Some(event_tx), run_log, "runtime", line);
     }
 }
 
@@ -12374,14 +12554,7 @@ fn emit_task_report_logs_async(
     note_verbosity: NoteVerbosity,
 ) {
     for line in render_task_report_sections(sections, false, note_verbosity) {
-        emit_task_log(
-            event_tx,
-            run_log,
-            task_id,
-            line.level,
-            LogStream::Meta,
-            line.text,
-        );
+        emit_report_line(Some(event_tx), run_log, task_id, line);
     }
 }
 
@@ -12451,6 +12624,7 @@ fn render_task_report_sections(
 struct RenderedReportLine {
     text: String,
     level: LogLevel,
+    report_version_change: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -12691,6 +12865,7 @@ fn render_npm_package_footer<'a>(
         }
         if idx == 0 {
             lines.push(RenderedReportLine {
+                report_version_change: None,
                 text: String::new(),
                 level: LogLevel::Info,
             });
@@ -12734,6 +12909,7 @@ fn render_npm_package_footer<'a>(
             .unwrap_or_else(|| visible_width(status_header))
             .max(visible_width(status_header));
         lines.push(RenderedReportLine {
+            report_version_change: None,
             text: title,
             level: LogLevel::Info,
         });
@@ -12747,6 +12923,7 @@ fn render_npm_package_footer<'a>(
             (status_header, None, status_w),
         ]);
         lines.push(RenderedReportLine {
+            report_version_change: None,
             text: format_report_row(&header),
             level: LogLevel::Info,
         });
@@ -12811,6 +12988,7 @@ fn render_npm_package_footer<'a>(
             ]);
             let (row_text, overflow_notes) = format_table_row(&cells);
             lines.push(RenderedReportLine {
+                report_version_change: Some(value_change),
                 text: row_text,
                 level: report_row_level(&key, row),
             });
@@ -12826,6 +13004,7 @@ fn render_npm_package_footer<'a>(
                 }
                 let tag = render_report_note_prefix_for_row(&key, row, color);
                 lines.push(RenderedReportLine {
+                    report_version_change: None,
                     text: format!("  {tag} {}", sanitize_report_cell_text(&note)),
                     level: report_row_level(&key, row),
                 });
@@ -12839,6 +13018,7 @@ fn render_npm_package_footer<'a>(
                 }
                 let tag = render_report_note_prefix_for_row(&key, row, color);
                 lines.push(RenderedReportLine {
+                    report_version_change: None,
                     text: format!("  {tag} {}", sanitize_report_cell_text(note)),
                     level: report_row_level(&key, row),
                 });
@@ -12861,12 +13041,14 @@ fn render_command_diagnostics<'a>(
             }
             if lines.is_empty() {
                 lines.push(RenderedReportLine {
+                    report_version_change: None,
                     text: "Command Diagnostics".to_string(),
                     level: LogLevel::Info,
                 });
             }
             if !result.label.is_empty() {
                 lines.push(RenderedReportLine {
+                    report_version_change: None,
                     text: sanitize_report_cell_text(&result.label),
                     level: LogLevel::Info,
                 });
@@ -12880,6 +13062,7 @@ fn render_command_diagnostics<'a>(
 fn render_diagnostic_rows(rows: &[TaskReportRow], color: bool) -> Vec<RenderedReportLine> {
     rows.iter()
         .map(|row| RenderedReportLine {
+            report_version_change: None,
             text: format!(
                 "  {} {}",
                 render_report_note_prefix_for_row("command_diagnostics", row, color),
@@ -12998,10 +13181,12 @@ fn render_package_change_rollup_with_width<'a>(
     }
 
     let mut lines = vec![RenderedReportLine {
+        report_version_change: None,
         text: String::new(),
         level: LogLevel::Info,
     }];
     lines.push(RenderedReportLine {
+        report_version_change: None,
         text: "Package Change Rollup".to_string(),
         level: LogLevel::Info,
     });
@@ -13100,14 +13285,17 @@ fn render_package_change_rollup_with_width<'a>(
     ]);
 
     lines.push(RenderedReportLine {
+        report_version_change: None,
         text: render_box_separator('┌', '┬', '┐', &widths),
         level: LogLevel::Info,
     });
     lines.push(RenderedReportLine {
+        report_version_change: None,
         text: render_box_row(&header, color),
         level: LogLevel::Info,
     });
     lines.push(RenderedReportLine {
+        report_version_change: None,
         text: render_box_separator('├', '┼', '┤', &widths),
         level: LogLevel::Info,
     });
@@ -13120,8 +13308,8 @@ fn render_package_change_rollup_with_width<'a>(
         let (group_text, group_overflow) = fit_visible(&row.category, group_w);
         let (task_text, task_overflow) = fit_visible(&row.task, task_w);
         let (item_text, item_overflow) = fit_visible(&row.item, item_w);
-        let (before_text, before_overflow) = fit_visible(&row.before, before_w);
-        let (after_text, after_overflow) = fit_visible(&row.after, after_w);
+        let ((before_text, before_overflow), (after_text, after_overflow)) =
+            fit_version_pair(&row.before, &row.after, before_w, after_w);
         let (note_text, note_overflow) = fit_visible(&row.note, notes_w);
         let color_enabled = color_output_enabled(color);
         let (before_color, after_color) = if color_enabled {
@@ -13172,6 +13360,7 @@ fn render_package_change_rollup_with_width<'a>(
             BoxCell::plain(&note_text, notes_w),
         ]);
         lines.push(RenderedReportLine {
+            report_version_change: Some(report_values_are_version_change(&row.before, &row.after)),
             text: render_box_row(&cells, color),
             level,
         });
@@ -13181,6 +13370,7 @@ fn render_package_change_rollup_with_width<'a>(
         if note_overflow {
             if let Some(diagnostic) = &row.diagnostic_row {
                 lines.push(RenderedReportLine {
+                    report_version_change: None,
                     text: format!(
                         "  {} {}",
                         render_report_note_prefix_for_row("command_diagnostics", diagnostic, color),
@@ -13207,6 +13397,7 @@ fn render_package_change_rollup_with_width<'a>(
                 && should_render_inline_note(InlineNoteKind::Overflow, row.status, note_verbosity)
             {
                 lines.push(RenderedReportLine {
+                    report_version_change: None,
                     text: format!(
                         "  [{}] continued {label}: {full}",
                         if color_output_enabled(color) {
@@ -13223,6 +13414,7 @@ fn render_package_change_rollup_with_width<'a>(
     }
 
     lines.push(RenderedReportLine {
+        report_version_change: None,
         text: render_box_separator('└', '┴', '┘', &widths),
         level: LogLevel::Info,
     });
@@ -13282,10 +13474,12 @@ fn render_final_task_overview<'a>(
     }
 
     let mut lines = vec![RenderedReportLine {
+        report_version_change: None,
         text: String::new(),
         level: LogLevel::Info,
     }];
     lines.push(RenderedReportLine {
+        report_version_change: None,
         text: "Final Task Overview".to_string(),
         level: LogLevel::Info,
     });
@@ -13336,6 +13530,7 @@ fn render_final_task_overview<'a>(
     let [category_w, task_w, outcome_w, items_w, notes_w] = widths;
 
     lines.push(RenderedReportLine {
+        report_version_change: None,
         text: render_box_separator(
             '┌',
             '┬',
@@ -13345,6 +13540,7 @@ fn render_final_task_overview<'a>(
         level: LogLevel::Info,
     });
     lines.push(RenderedReportLine {
+        report_version_change: None,
         text: render_box_row(
             &[
                 BoxCell::plain("Group", category_w),
@@ -13358,6 +13554,7 @@ fn render_final_task_overview<'a>(
         level: LogLevel::Info,
     });
     lines.push(RenderedReportLine {
+        report_version_change: None,
         text: render_box_separator(
             '├',
             '┼',
@@ -13375,6 +13572,7 @@ fn render_final_task_overview<'a>(
         let (notes_text, notes_overflow) = fit_visible(&row.notes, notes_w);
         let color_enabled = color_output_enabled(color);
         lines.push(RenderedReportLine {
+            report_version_change: None,
             text: render_box_row(
                 &[
                     BoxCell::plain(&category_text, category_w),
@@ -13402,6 +13600,7 @@ fn render_final_task_overview<'a>(
             && should_render_task_status_note(row.status, note_verbosity, InlineNoteKind::Overflow)
         {
             lines.push(RenderedReportLine {
+                report_version_change: None,
                 text: format!(
                     "  [{}] continued group: {}",
                     task_status_tag_from_parts(row.status, row.has_issues, color),
@@ -13415,6 +13614,7 @@ fn render_final_task_overview<'a>(
             && should_render_task_status_note(row.status, note_verbosity, InlineNoteKind::Overflow)
         {
             lines.push(RenderedReportLine {
+                report_version_change: None,
                 text: format!(
                     "  [{}] continued task: {}",
                     task_status_tag_from_parts(row.status, row.has_issues, color),
@@ -13428,6 +13628,7 @@ fn render_final_task_overview<'a>(
             && should_render_task_status_note(row.status, note_verbosity, InlineNoteKind::Overflow)
         {
             lines.push(RenderedReportLine {
+                report_version_change: None,
                 text: format!(
                     "  [{}] continued items: {}",
                     task_status_tag_from_parts(row.status, row.has_issues, color),
@@ -13441,6 +13642,7 @@ fn render_final_task_overview<'a>(
             && should_render_task_status_note(row.status, note_verbosity, InlineNoteKind::Overflow)
         {
             lines.push(RenderedReportLine {
+                report_version_change: None,
                 text: format!(
                     "  [{}] continued notes: {}",
                     task_status_tag_from_parts(row.status, row.has_issues, color),
@@ -13451,6 +13653,7 @@ fn render_final_task_overview<'a>(
         }
     }
     lines.push(RenderedReportLine {
+        report_version_change: None,
         text: render_box_separator(
             '└',
             '┴',
@@ -13507,14 +13710,17 @@ fn render_attention_required<'a>(
     let [task_w, severity_w, issue_w, action_w] = widths;
 
     let mut lines = vec![RenderedReportLine {
+        report_version_change: None,
         text: String::new(),
         level: LogLevel::Warn,
     }];
     lines.push(RenderedReportLine {
+        report_version_change: None,
         text: "Needs Attention".to_string(),
         level: LogLevel::Warn,
     });
     lines.push(RenderedReportLine {
+        report_version_change: None,
         text: format_report_row(&[
             ("Task", None, task_w),
             ("Severity", None, severity_w),
@@ -13556,11 +13762,13 @@ fn render_attention_required<'a>(
         ]);
         let level = advisory_severity_level(row.severity);
         lines.push(RenderedReportLine {
+            report_version_change: None,
             text: row_text,
             level,
         });
         for note in overflow_notes {
             lines.push(RenderedReportLine {
+                report_version_change: None,
                 text: format!(
                     "  {} {}",
                     advisory_severity_prefix(row.severity, color),
@@ -13719,10 +13927,12 @@ fn render_per_task_changes<'a>(
     }
 
     let mut lines = vec![RenderedReportLine {
+        report_version_change: None,
         text: String::new(),
         level: LogLevel::Info,
     }];
     lines.push(RenderedReportLine {
+        report_version_change: None,
         text: "Per-Task Changes".to_string(),
         level: LogLevel::Info,
     });
@@ -13730,6 +13940,7 @@ fn render_per_task_changes<'a>(
     for entry in entries {
         let level = task_status_level_from_parts(entry.result.status, entry.result.has_issues());
         lines.push(RenderedReportLine {
+            report_version_change: None,
             text: if debug_report {
                 format!(
                     "[{}] {} ({})",
@@ -13755,6 +13966,7 @@ fn render_per_task_changes<'a>(
                 .map(String::as_str)
                 .unwrap_or("No changes reported.");
             lines.push(RenderedReportLine {
+                report_version_change: None,
                 text: format!("  {detail}"),
                 level,
             });
@@ -13766,6 +13978,7 @@ fn render_per_task_changes<'a>(
                 continue;
             }
             lines.push(RenderedReportLine {
+                report_version_change: None,
                 text: format!("  {}", section.title),
                 level: LogLevel::Info,
             });
@@ -13815,6 +14028,7 @@ fn render_per_task_changes<'a>(
                 .max(visible_width(notes_header))
                 .min(report_notes_width_cap_for_section(&section.key, 40));
             lines.push(RenderedReportLine {
+                report_version_change: None,
                 text: format!(
                     "  {}",
                     format_report_row(&[
@@ -13874,6 +14088,7 @@ fn render_per_task_changes<'a>(
                     },
                 ]);
                 lines.push(RenderedReportLine {
+                    report_version_change: Some(value_change),
                     text: format!("  {row_text}"),
                     level: report_row_level(&section.key, row),
                 });
@@ -13888,6 +14103,7 @@ fn render_per_task_changes<'a>(
                         continue;
                     }
                     lines.push(RenderedReportLine {
+                        report_version_change: None,
                         text: format!(
                             "    {} {}",
                             render_report_note_prefix_for_row(&section.key, row, color),
@@ -13900,6 +14116,7 @@ fn render_per_task_changes<'a>(
                     let kind = classify_row_note_kind(&section.key, row.status);
                     if debug_report && should_render_inline_note(kind, row.status, note_verbosity) {
                         lines.push(RenderedReportLine {
+                            report_version_change: None,
                             text: format!(
                                 "    {} {}",
                                 render_report_note_prefix_for_row(&section.key, row, color),
@@ -13951,16 +14168,19 @@ fn render_update_details<'a>(
     }
 
     let mut lines = vec![RenderedReportLine {
+        report_version_change: None,
         text: String::new(),
         level: LogLevel::Info,
     }];
     lines.push(RenderedReportLine {
+        report_version_change: None,
         text: "Update Details".to_string(),
         level: LogLevel::Info,
     });
 
     for (key, title, rows) in sections {
         lines.push(RenderedReportLine {
+            report_version_change: None,
             text: title,
             level: LogLevel::Info,
         });
@@ -14004,6 +14224,7 @@ fn render_update_details<'a>(
             .max(visible_width(notes_header))
             .min(report_notes_width_cap_for_section(&key, 36));
         lines.push(RenderedReportLine {
+            report_version_change: None,
             text: format_report_row(&[
                 (task_header, None, task_w),
                 (item_header, None, item_w),
@@ -14062,6 +14283,7 @@ fn render_update_details<'a>(
                 },
             ]);
             lines.push(RenderedReportLine {
+                report_version_change: Some(value_change),
                 text: row_text,
                 level: LogLevel::Info,
             });
@@ -14071,6 +14293,7 @@ fn render_update_details<'a>(
                     continue;
                 }
                 lines.push(RenderedReportLine {
+                    report_version_change: None,
                     text: format!(
                         "  {} {}",
                         render_report_note_prefix(row.status, color),
@@ -14376,13 +14599,153 @@ fn report_row_level(section_key: &str, row: &TaskReportRow) -> LogLevel {
     report_status_level(row.status)
 }
 
+/// Fits an adjacent before/after pair. When either side would clip and the exact pair
+/// is a version change, both sides keep their distinguishing segments instead of
+/// clipping to an identical prefix. Callers choose colors from the full values.
+fn fit_version_pair(
+    before: &str,
+    after: &str,
+    before_w: usize,
+    after_w: usize,
+) -> ((String, bool), (String, bool)) {
+    let plain_before = fit_visible(before, before_w);
+    let plain_after = fit_visible(after, after_w);
+    if !(plain_before.1 || plain_after.1) {
+        return (plain_before, plain_after);
+    }
+    let (clean_before, clean_after) = (
+        sanitize_report_cell_text(before),
+        sanitize_report_cell_text(after),
+    );
+    match condense_version_pair(&clean_before, &clean_after, before_w, after_w) {
+        Some((b, a)) => {
+            let (tb, ta) = (b != clean_before, a != clean_after);
+            (
+                (pad_visible(&b, before_w), tb),
+                (pad_visible(&a, after_w), ta),
+            )
+        }
+        None => (plain_before, plain_after),
+    }
+}
+
+fn condense_version_pair(
+    before: &str,
+    after: &str,
+    before_w: usize,
+    after_w: usize,
+) -> Option<(String, String)> {
+    if !crate::ui::report_values_are_version_change(before, after) {
+        return None;
+    }
+    // Compare only the recognized base (value without a trailing ` (annotation)`),
+    // exactly as the authoritative change decision does.
+    let before_base = crate::ui::report_value_for_change_compare(before);
+    let after_base = crate::ui::report_value_for_change_compare(after);
+    if before_base.contains(char::is_whitespace) || after_base.contains(char::is_whitespace) {
+        return None;
+    }
+    let before_note = before.get(before_base.len()..).unwrap_or("");
+    let after_note = after.get(after_base.len()..).unwrap_or("");
+    let b: Vec<char> = before_base.chars().collect();
+    let a: Vec<char> = after_base.chars().collect();
+    let shorter = b.len().min(a.len());
+    let pre = (0..shorter).take_while(|&i| b[i] == a[i]).count();
+    let suf = (0..shorter - pre)
+        .take_while(|&i| b[b.len() - 1 - i] == a[a.len() - 1 - i])
+        .count();
+    Some((
+        condense_annotated_version(&b, before_note, pre, suf, before_w),
+        condense_annotated_version(&a, after_note, pre, suf, after_w),
+    ))
+}
+
+/// Fits a version base plus its optional trailing annotation. The annotation is kept
+/// only when enough room remains for a meaningful base; otherwise the base keeps the
+/// width and the full annotated value stays available in the overflow detail.
+/// The annotation is budgeted by terminal display width, not char count.
+fn condense_annotated_version(
+    base: &[char],
+    note: &str,
+    pre: usize,
+    suf: usize,
+    width: usize,
+) -> String {
+    let note_len = unicode_width::UnicodeWidthStr::width(note);
+    if base.len() + note_len <= width {
+        return base.iter().collect::<String>() + note;
+    }
+    let budget = width.saturating_sub(note_len);
+    if note_len > 0 && budget >= 8 && base.len() > budget {
+        return condense_version_token(base, pre, suf, budget) + note;
+    }
+    condense_version_token(base, pre, suf, width)
+}
+
+/// Keeps the differing middle of a version plus as much shared context as fits,
+/// marking each cut side with `…`.
+fn condense_version_token(chars: &[char], pre: usize, suf: usize, width: usize) -> String {
+    if chars.len() <= width {
+        return chars.iter().collect();
+    }
+    let mid = &chars[pre..chars.len() - suf];
+    let render = |left: usize, right: usize| -> String {
+        let mut s = String::new();
+        if left < pre {
+            s.push('…');
+        }
+        s.extend(&chars[pre - left..pre]);
+        s.extend(mid);
+        s.extend(&chars[chars.len() - suf..chars.len() - suf + right]);
+        if right < suf {
+            s.push('…');
+        }
+        s
+    };
+    let (mut left, mut right) = (pre, suf);
+    while render(left, right).chars().count() > width && (left > 0 || right > 0) {
+        if left >= right && left > 0 {
+            left -= 1;
+        } else {
+            right -= 1;
+        }
+    }
+    let out = render(left, right);
+    if out.chars().count() <= width {
+        return out;
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let head: String = mid.iter().take(width - 1).collect();
+    head + "…"
+}
+
 fn format_table_row(cells: &[TableCell<'_>]) -> (String, Vec<String>) {
     let mut overflow_notes = Vec::new();
+    let mut fitted: Vec<(String, bool)> = cells
+        .iter()
+        .map(|cell| fit_visible(cell.text, cell.width))
+        .collect();
+    for idx in 0..cells.len().saturating_sub(1) {
+        if cells[idx].overflow_label == Some("before")
+            && cells[idx + 1].overflow_label == Some("after")
+        {
+            let (b, a) = fit_version_pair(
+                cells[idx].text,
+                cells[idx + 1].text,
+                cells[idx].width,
+                cells[idx + 1].width,
+            );
+            fitted[idx] = b;
+            fitted[idx + 1] = a;
+        }
+    }
     let text = cells
         .iter()
+        .zip(fitted)
         .enumerate()
-        .map(|(idx, cell)| {
-            let (plain, truncated) = fit_visible(cell.text, cell.width);
+        .map(|(idx, (cell, (plain, truncated)))| {
             if truncated {
                 if let Some(label) = cell.overflow_label {
                     overflow_notes.push(format!(
@@ -14907,7 +15270,24 @@ fn emit_task_log(
     stream: LogStream,
     line: String,
 ) {
-    emit_task_log_records(Some(event_tx), run_log, task_id, level, stream, &line);
+    emit_task_log_records(Some(event_tx), run_log, task_id, level, stream, &line, None);
+}
+
+fn emit_report_line(
+    event_tx: Option<&DashboardSender>,
+    run_log: Option<&Arc<RunLogSink>>,
+    task_id: &str,
+    line: RenderedReportLine,
+) {
+    emit_task_log_records(
+        event_tx,
+        run_log,
+        task_id,
+        line.level,
+        LogStream::Meta,
+        &line.text,
+        line.report_version_change,
+    );
 }
 
 fn emit_task_log_records(
@@ -14917,6 +15297,7 @@ fn emit_task_log_records(
     level: LogLevel,
     stream: LogStream,
     line: &str,
+    report_version_change: Option<bool>,
 ) {
     let task_id = if task_id == "runtime" {
         RUN_LOG_SCOPE
@@ -14930,6 +15311,7 @@ fn emit_task_log_records(
             level,
             stream,
             line: line.to_string(),
+            report_version_change,
         };
         if event_tx.is_none() {
             if let Some(log) = run_log {
