@@ -82,3 +82,19 @@ jobs:
           } finally {
             Pop-Location
           }
+
+  release-admin-admission:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: 479da4b0f4c22fd6659beaef7692b6d2fd7f6e53
+          persist-credentials: false
+      - name: Exercise the admission test for the exact signed revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 479da4b0f4c22fd6659beaef7692b6d2fd7f6e53
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 test --locked -p release-admin manifest_policy::tests::admission_binds_every_field_of_the_reproduced_windows_build
