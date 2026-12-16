@@ -256,6 +256,97 @@ fn cancellable_public_input_preserves_bytes_bounds_and_releases_staged_handle() 
 
 #[cfg(target_os = "linux")]
 #[test]
+fn anonymous_public_input_is_sealed_bounded_and_independent_of_ambient_temp() {
+    use dev_tools_command::run_bounded_command_with_anonymous_public_input_and_cancellation;
+    const FIXTURE: &str = "DEV_TOOLS_CHECK_ANONYMOUS_PUBLIC_INPUT";
+    if std::env::var_os(FIXTURE).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let not_directory = root.path().join("replaced-temp");
+        fs::write(&not_directory, b"not a directory").unwrap();
+        for bad_temp in [root.path().join("missing-temp"), not_directory] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "anonymous_public_input_is_sealed_bounded_and_independent_of_ambient_temp",
+                    "--nocapture",
+                ])
+                .env(FIXTURE, "1")
+                .env("TMPDIR", bad_temp)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        return;
+    }
+
+    // In this separate process the legacy staging backend actually fails.
+    let executable = Path::new("/usr/bin/sh");
+    let args = [
+        "-c".into(),
+        r#"case "$(/usr/bin/readlink /proc/$$/fd/0)" in /memfd:dev-tools-public-stdin*) ;; *) exit 29;; esac; if (: > /proc/self/fd/0) 2>/dev/null; then exit 30; fi; exec /usr/bin/cat"#.into(),
+    ];
+    let env = BTreeMap::new();
+    let request = BoundedCommand {
+        executable,
+        arguments: &args,
+        environment: &env,
+        cwd: None,
+        timeout: Duration::from_secs(5),
+        output_limit: 32,
+    };
+    let data = b"exact\0public input\n";
+    let cancelled = AtomicBool::new(false);
+    let legacy = run_bounded_command_with_public_input(&request, data).unwrap_err();
+    assert_eq!(legacy.kind(), BoundedCommandErrorKind::InvalidPublicInput);
+    let output = run_bounded_command_with_anonymous_public_input_and_cancellation(
+        &request, data, &cancelled,
+    )
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, data);
+    assert!(output.stderr.is_empty());
+
+    cancelled.store(true, Ordering::Release);
+    let error = run_bounded_command_with_anonymous_public_input_and_cancellation(
+        &request, data, &cancelled,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), BoundedCommandErrorKind::Cancelled);
+    let error = run_bounded_command_with_anonymous_public_input_and_cancellation(
+        &request,
+        &vec![0; (16 << 20) + 1],
+        &cancelled,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), BoundedCommandErrorKind::InvalidPublicInput);
+    cancelled.store(false, Ordering::Release);
+    let limited = BoundedCommand {
+        output_limit: 4,
+        ..request
+    };
+    let error = run_bounded_command_with_anonymous_public_input_and_cancellation(
+        &limited, data, &cancelled,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.kind(),
+        BoundedCommandErrorKind::OutputLimit(BoundedCommandStream::Stdout)
+    );
+    assert!(
+        !fs::read_dir("/proc/self/fd").unwrap().flatten().any(|fd| {
+            fs::read_link(fd.path()).is_ok_and(|target| {
+                target
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .starts_with(b"/memfd:dev-tools-public-stdin")
+            })
+        }),
+        "staged public input descriptor survived completion"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn held_executable_read_handles_follow_the_held_inode_not_the_replaced_path() {
     use std::io::{Read, Write};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
