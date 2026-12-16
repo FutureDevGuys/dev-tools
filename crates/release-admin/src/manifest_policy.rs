@@ -53,6 +53,13 @@ const ACCEPTED_WINDOWS_BUILDS: &[WindowsBuild<'static>] = &[
         sha256: "57eaf03e2ebd24d905aba97cff80afe8e01a61352e8c723ab8e2600ec7993516",
     },
     WindowsBuild {
+        product: "update-all",
+        version: "0.1.26",
+        source_commit: "fefe1f00c75a66f9c9906440e039ce71fb5cf011",
+        length: 10_756_096,
+        sha256: "97e4db9b90efdbde0e2f62f9882025b543c519e24557d0819edcbcde7de66772",
+    },
+    WindowsBuild {
         product: "sync-configs",
         version: "0.4.1",
         source_commit: "58d90e6105162d1812246bd7bd4bd8bd0027db30",
@@ -85,12 +92,17 @@ mod tests {
         require_windows_acceptance(accepted()).unwrap();
         let current = || WindowsBuild {
             product: "update-all",
-            version: "0.1.25",
-            source_commit: "b3575f4e261c4dfbbe8c0523924159741ff8aa59",
-            length: 10_734_592,
-            sha256: "57eaf03e2ebd24d905aba97cff80afe8e01a61352e8c723ab8e2600ec7993516",
+            version: "0.1.26",
+            source_commit: "fefe1f00c75a66f9c9906440e039ce71fb5cf011",
+            length: 10_756_096,
+            sha256: "97e4db9b90efdbde0e2f62f9882025b543c519e24557d0819edcbcde7de66772",
         };
         require_windows_acceptance(current()).unwrap();
+        assert!(require_windows_acceptance(WindowsBuild {
+            sha256: "d0e62aabb7ca67f7d95121856306fdf68012bdc39f2a383d012caaa320b7f4a0",
+            ..current()
+        })
+        .is_err());
         assert!(require_windows_acceptance(WindowsBuild {
             sha256: accepted().sha256,
             ..current()
