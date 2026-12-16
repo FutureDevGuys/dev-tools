@@ -1,9 +1,6 @@
-name: Windows artifact candidates
+name: Qualification only - Update All 0.1.26 paired Windows reproduction
 
 on:
-  pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -13,24 +10,48 @@ env:
   CARGO_INCREMENTAL: '0'
   RUST_VERSION: '1.100.1'
   BUILD_TARGET: x86_64-pc-windows-msvc
+  PRODUCT_COMMIT: fefe1f00c75a66f9c9906440e039ce71fb5cf011
+  PRODUCT_TREE: 0d0a6e5da4e3127f56831ed768962bdbfef89bca
+  REQUIRED_IMAGE_OS: win25-vs2026
+  REQUIRED_IMAGE_VERSION: '20261213.340.1'
 
 jobs:
   windows-artifacts:
+    name: Candidate ${{ matrix.worker }}
     runs-on: windows-2025
+    strategy:
+      fail-fast: true
+      max-parallel: 2
+      matrix:
+        worker: [a, b]
     timeout-minutes: 30
     defaults:
       run:
         shell: pwsh
     steps:
+      - name: Reject the wrong runner before source checkout
+        run: |
+          if ($env:ImageOS -cne $env:REQUIRED_IMAGE_OS -or $env:ImageVersion -cne $env:REQUIRED_IMAGE_VERSION) {
+            throw "Wrong release candidate runner: $env:ImageOS $env:ImageVersion"
+          }
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          ref: ${{ env.PRODUCT_COMMIT }}
+      - name: Verify the admitted signed product source identity
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git rev-parse HEAD) -cne $env:PRODUCT_COMMIT -or
+              (git rev-parse 'HEAD^{tree}') -cne $env:PRODUCT_TREE -or
+              (git status --porcelain).Length -ne 0) {
+            throw "Checkout does not match the exact approved product commit and tree"
+          }
       - name: Build the locked release binaries
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           Write-Host "Runner image: $env:ImageOS $env:ImageVersion"
           rustup toolchain install $env:RUST_VERSION --profile minimal --target $env:BUILD_TARGET
-          $env:DEV_TOOLS_GIT_COMMIT = $env:GITHUB_SHA
+          $env:DEV_TOOLS_GIT_COMMIT = $env:PRODUCT_COMMIT
           $env:DEV_TOOLS_GIT_DIRTY = '0'
           $env:SOURCE_DATE_EPOCH = git -c filter.git-crypt.smudge=cat -c filter.git-crypt.clean=cat -c filter.git-crypt.required=false show -s --format=%ct HEAD
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
@@ -61,7 +82,7 @@ jobs:
             }
             $identity = & $binary build-info --json | ConvertFrom-Json
             if ($identity.product -cne $name -or $identity.version -cne $version -or
-                $identity.target -cne $env:BUILD_TARGET -or $identity.source_commit -cne $env:GITHUB_SHA -or
+                $identity.target -cne $env:BUILD_TARGET -or $identity.source_commit -cne $env:PRODUCT_COMMIT -or
                 $identity.source_state -cne 'clean' -or $identity.profile -cne 'release') {
               throw "Unexpected build identity for $name"
             }
@@ -147,8 +168,35 @@ jobs:
           cargo "+$env:RUST_VERSION" test --locked --target $env:BUILD_TARGET -p sync-configs --test overlay_contracts --test standalone_contracts
           cargo "+$env:RUST_VERSION" test --locked --target $env:BUILD_TARGET -p sync-configs --lib overlay::transaction::sys::tests::
           cargo "+$env:RUST_VERSION" test --locked --target $env:BUILD_TARGET -p update-all --lib tasks::windows_tests::
+      - name: Record independent candidate evidence
+        env:
+          QUALIFICATION_WORKER: ${{ matrix.worker }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $dir = Join-Path $PWD 'target/windows-candidates'
+          $binary = Join-Path $dir 'update-all-0.1.26-windows-x86_64.exe'
+          $identity = & $binary build-info --json | ConvertFrom-Json
+          if ($identity.version -cne '0.1.26' -or $identity.source_commit -cne $env:PRODUCT_COMMIT) {
+            throw "Wrong Update All candidate identity"
+          }
+          [ordered]@{
+            product_commit = $env:PRODUCT_COMMIT
+            product_tree = $env:PRODUCT_TREE
+            workflow_sha = $env:GITHUB_SHA
+            run_id = $env:GITHUB_RUN_ID
+            run_attempt = $env:GITHUB_RUN_ATTEMPT
+            worker = $env:QUALIFICATION_WORKER
+            image_os = $env:ImageOS
+            image_version = $env:ImageVersion
+            rustc = (& rustc "+$env:RUST_VERSION" --version)
+            target = $identity.target
+            executable_length = (Get-Item -LiteralPath $binary).Length
+            executable_sha256 = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+          } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $dir 'qualification-receipt.json') -Encoding utf8NoBOM
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: windows-x86_64-${{ github.sha }}
-          path: target/windows-candidates/*.exe
+          name: windows-x86_64-${{ env.PRODUCT_COMMIT }}-${{ matrix.worker }}
+          path: |
+            target/windows-candidates/*.exe
+            target/windows-candidates/qualification-receipt.json
           if-no-files-found: error
