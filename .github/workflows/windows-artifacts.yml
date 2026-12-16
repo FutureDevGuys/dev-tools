@@ -1,154 +1,84 @@
-name: Windows artifact candidates
+name: Qualification only - native Windows Update All preview
 
 on:
-  pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
 
-env:
-  CARGO_INCREMENTAL: '0'
-  RUST_VERSION: '1.100.1'
-  BUILD_TARGET: x86_64-pc-windows-msvc
-
 jobs:
-  windows-artifacts:
+  exact-artifact:
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 10
     defaults:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Build the locked release binaries
+      - name: Verify exact qualified artifact and planner behavior
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          Write-Host "Runner image: $env:ImageOS $env:ImageVersion"
-          rustup toolchain install $env:RUST_VERSION --profile minimal --target $env:BUILD_TARGET
-          $env:DEV_TOOLS_GIT_COMMIT = $env:GITHUB_SHA
-          $env:DEV_TOOLS_GIT_DIRTY = '0'
-          $env:SOURCE_DATE_EPOCH = git -c filter.git-crypt.smudge=cat -c filter.git-crypt.clean=cat -c filter.git-crypt.required=false show -s --format=%ct HEAD
-          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
-          $env:CARGO_ENCODED_RUSTFLAGS = @(
-            "--remap-path-prefix=$env:GITHUB_WORKSPACE=/dev-tools/source",
-            "--remap-path-prefix=$cargoHome=/dev-tools/cargo-home",
-            '-Ctarget-feature=+crt-static',
-            '-Clink-arg=/Brepro'
-          ) -join [char]31
-          cargo "+$env:RUST_VERSION" build --locked --release --target $env:BUILD_TARGET --package update-all --package sync-configs --bins
-      - name: Verify and package the Windows executables
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $packages = cargo "+$env:RUST_VERSION" metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
-          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
-          $mt = Get-ChildItem $sdk -Filter mt.exe -File -Recurse |
-            Where-Object { $_.Directory.Name -eq 'x64' } |
-            Sort-Object FullName -Descending | Select-Object -First 1
-          if (!$mt) { throw 'Windows SDK manifest tool was not found' }
-          $candidateDir = New-Item -ItemType Directory -Path (Join-Path $PWD 'target/windows-candidates')
-          $smokeDir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'windows-product-smoke')
-          foreach ($name in @('update-all', 'sync-configs')) {
-            $version = ($packages.packages | Where-Object name -eq $name).version
-            $binary = Join-Path $candidateDir.FullName "$name-$version-windows-x86_64.exe"
-            Copy-Item "target/$env:BUILD_TARGET/release/$name.exe" $binary
-            if ((& $binary --version) -cne "$name $version") {
-              throw "Unexpected version output for $name"
-            }
-            $identity = & $binary build-info --json | ConvertFrom-Json
-            if ($identity.product -cne $name -or $identity.version -cne $version -or
-                $identity.target -cne $env:BUILD_TARGET -or $identity.source_commit -cne $env:GITHUB_SHA -or
-                $identity.source_state -cne 'clean' -or $identity.profile -cne 'release') {
-              throw "Unexpected build identity for $name"
-            }
-            $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($binary)
-            if ($info.ProductName -cne $name -or $info.OriginalFilename -cne "$name.exe" -or
-                $info.FileVersion -cne $version -or $info.ProductVersion -cne $version) {
-              throw "Unexpected VERSIONINFO resource for $name"
-            }
-            $manifestPath = Join-Path $smokeDir.FullName "$name.manifest"
-            & $mt.FullName -nologo "-inputresource:$binary;#1" "-out:$manifestPath"
-            [xml]$manifest = Get-Content $manifestPath -Raw
-            $execution = $manifest.SelectSingleNode("//*[local-name()='requestedExecutionLevel']")
-            if ($manifest.assembly.assemblyIdentity.name -cne $name -or
-                $manifest.assembly.assemblyIdentity.version -cne "$version.0" -or
-                $execution.level -cne 'asInvoker' -or $execution.uiAccess -cne 'false') {
-              throw "Unexpected application manifest for $name"
-            }
-            if ($name -eq 'update-all') {
-              $config = Join-Path $smokeDir.FullName 'update-all.toml'
-              & $binary config init --path $config
-              & $binary config validate --strict --path $config
-              $runDir = Join-Path $smokeDir.FullName 'runs'
-              $runDirToml = ConvertTo-Json -InputObject $runDir -Compress
-              $taskConfig = Join-Path $smokeDir.FullName 'candidate-config.toml'
-              Set-Content -LiteralPath $taskConfig -Value @(
-                '[logging]'
-                "run_dir = $runDirToml"
-                '[updaters]'
-                'catalogs = ["candidate-smoke.toml"]'
-              )
-              Set-Content -LiteralPath (Join-Path $smokeDir.FullName 'candidate-smoke.toml') -Value @(
-                '[tasks."local/candidate-smoke"]'
-                'label = "Candidate smoke task"'
-                'os = ["windows"]'
-                'detect_mode = "command_available"'
-                'command = "cmd"'
-                'args = ["/d", "/c", "echo candidate smoke completed"]'
-                'category = "maintenance"'
-                'policy_key = "tool_update"'
-              )
-              Push-Location $smokeDir.FullName
-              try {
-                & $binary --config $taskConfig --plain --only local/candidate-smoke
-              } finally {
-                Pop-Location
-              }
-              $journal = @(Get-ChildItem -LiteralPath $runDir -Recurse -File -Filter run.json)
-              if ($journal.Count -ne 1) { throw 'Expected one Update All run journal' }
-              $run = Get-Content -LiteralPath $journal[0].FullName -Raw | ConvertFrom-Json
-              if ($run.host_os -cne 'windows' -or ($run.selected_tasks -join ',') -cne 'local/candidate-smoke' -or
-                  $run.tasks.Count -ne 1 -or $run.tasks[0].status -cne 'completed') {
-                throw 'Update All did not complete the selected Windows smoke task'
-              }
-              $PSNativeCommandUseErrorActionPreference = $false
-              try {
-                $result = & $binary update apply --offline --json | ConvertFrom-Json
-                if ($LASTEXITCODE -ne 3 -or $result.outcome -cne 'unsupported' -or $result.changed -ne $false) {
-                  throw 'Update All did not report Windows managed updates as unsupported'
-                }
-                $legacy = & $binary self check 2>&1
-                if ($LASTEXITCODE -eq 0 -or ($legacy -join "`n") -notmatch 'managed Dev Tools updates are unsupported on Windows') {
-                  throw 'Update All did not reject the legacy Windows release check'
-                }
-              } finally {
-                $PSNativeCommandUseErrorActionPreference = $true
-              }
-            } else {
-              $source = Join-Path $smokeDir.FullName 'source.json'
-              $target = Join-Path $smokeDir.FullName 'target.json'
-              Set-Content -LiteralPath $source -Value '{"updated": 2}'
-              Set-Content -LiteralPath $target -Value '{"updated": 1, "preserved": true}'
-              & $binary json-overlay $source $target
-              $updated = Get-Content -LiteralPath $target -Raw | ConvertFrom-Json
-              if ($updated.updated -ne 2 -or $updated.preserved -ne $true) {
-                throw 'SyncConfigs did not converge the overlay'
-              }
-            }
-            Get-FileHash -LiteralPath $binary -Algorithm SHA256 | Format-List
+          $commit = 'b3575f4e261c4dfbbe8c0523924159741ff8aa59'
+          $runId = '49750717846'
+          $upstream = gh run view $runId --repo FutureDevGuys/dev-tools --json headSha,conclusion | ConvertFrom-Json
+          if ($upstream.headSha -cne $commit -or $upstream.conclusion -cne 'success') { throw 'Wrong source run' }
+          $root = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'Update All native qualification')
+          gh run download $runId --repo FutureDevGuys/dev-tools --name "windows-x86_64-$commit" --dir $root.FullName
+          $binary = Join-Path $root.FullName 'update-all-0.1.25-windows-x86_64.exe'
+          if ((Get-Item -LiteralPath $binary).Length -ne 10734592 -or
+              (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant() -cne '57eaf03e2ebd24d905aba97cff80afe8e01a61352e8c723ab8e2600ec7993516') {
+            throw 'Candidate bytes do not match independent reproduction'
           }
-      - name: Exercise native Windows task and overlay contracts
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          cargo "+$env:RUST_VERSION" test --locked --target $env:BUILD_TARGET -p sync-configs --test overlay_contracts --test standalone_contracts
-          cargo "+$env:RUST_VERSION" test --locked --target $env:BUILD_TARGET -p sync-configs --lib overlay::transaction::sys::tests::
-          cargo "+$env:RUST_VERSION" test --locked --target $env:BUILD_TARGET -p update-all --lib tasks::windows_tests::
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: windows-x86_64-${{ github.sha }}
-          path: target/windows-candidates/*.exe
-          if-no-files-found: error
+          $identity = & $binary build-info --json | ConvertFrom-Json
+          if ($identity.product -cne 'update-all' -or $identity.version -cne '0.1.25' -or
+              $identity.source_commit -cne $commit -or $identity.source_state -cne 'clean' -or
+              $identity.target -cne 'x86_64-pc-windows-msvc' -or $identity.profile -cne 'release') {
+            throw 'Wrong executable identity'
+          }
+          $env:UPDATE_ALL_UI_STATE_FILE = Join-Path $root.FullName 'ui/choice.txt'
+          $runDir = Join-Path $root.FullName 'runs'
+          $tomlRunDir = ConvertTo-Json -InputObject $runDir -Compress
+          $config = Join-Path $root.FullName 'update-all.toml'
+          Set-Content -Encoding utf8NoBOM -LiteralPath $config -Value @(
+            '[logging]'
+            "run_dir = $tomlRunDir"
+            '[updaters]'
+            'run_all_detected = false'
+            'include = ["local/native-plan"]'
+            '[updaters.tasks."local/native-plan"]'
+            'os = ["windows"]'
+            'command = "unavailable-test-command"'
+            'detect_mode = "command_available"'
+            'command_candidates = [{ program = "cmd.exe", args = ["/d", "/c", "echo task> task-ran"], probe_args = ["/d", "/c", "echo probe> probe-ran"] }]'
+          )
+          Push-Location $root.FullName
+          try {
+            $preview = & $binary --config $config --only local/native-plan plan | ConvertFrom-Json
+            if ($preview.schema -cne 'update-all-local-plan-v1' -or $preview.coverage -cne 'partial' -or
+                $preview.host_os -cne 'windows' -or $preview.tasks.Count -ne 1 -or
+                $preview.tasks[0].id -cne 'local/native-plan' -or
+                $preview.tasks[0].detection -cne 'probe_deferred' -or $preview.tasks[0].freshness -cne 'unknown') {
+              throw 'Preview did not preserve tentative selection without verifying it'
+            }
+            foreach ($path in @('probe-ran', 'task-ran', $runDir, $env:UPDATE_ALL_UI_STATE_FILE)) {
+              if (Test-Path -LiteralPath $path) { throw "Preview unexpectedly wrote $path" }
+            }
+            & $binary --config $config --plain --only local/native-plan
+            if ((Get-Content -LiteralPath 'probe-ran' -Raw).Trim() -cne 'probe' -or
+                (Get-Content -LiteralPath 'task-ran' -Raw).Trim() -cne 'task') {
+              throw 'Positive control did not run the probe and task'
+            }
+            $artifacts = @(Get-ChildItem -LiteralPath $runDir -Recurse -File -Filter run.json)
+            if ($artifacts.Count -ne 1) { throw 'Expected one ordinary run report' }
+            $run = Get-Content -LiteralPath $artifacts[0].FullName -Raw | ConvertFrom-Json
+            if ($run.tasks.Count -ne 1 -or $run.tasks[0].task_id -cne 'local/native-plan' -or
+                $run.tasks[0].status -cne 'completed' -or $run.exit_code -ne 0) {
+              throw 'Ordinary control did not settle its selected task'
+            }
+            Write-Host 'Exact Windows 0.1.25 fixture passed: deferred preview with no writes, ordinary probe/task and persisted terminal report.'
+          } finally {
+            Pop-Location
+          }
