@@ -104,6 +104,9 @@ include = []
 # Built-in or custom updater IDs to always exclude.
 # Alias: "winget" expands to "winget-user" + "winget-machine".
 exclude = []
+# On Arch, list exact service unit names that must be restarted manually
+# or through their owning supervisor. They remain visible in the final report.
+# manual_service_restarts = ["worker@desktop.service"]
 # prompt_tty (default) | auto | never | required | skip | fail
 # prompt_tty prompts only from an interactive terminal; non-interactive runs
 # require an existing sudo session and fail loudly otherwise.

@@ -297,8 +297,13 @@ policy_key="tool_update"
         fs::write(
             config.join("config.toml"),
             format!(
-                "[install]\nauto_update=false\n[ui]\npersist_until_exit={}\n",
-                matches!(outcome, "service-quit" | "service-running-quit")
+                "[install]\nauto_update=false\n[ui]\npersist_until_exit={}\n{}",
+                matches!(outcome, "service-quit" | "service-running-quit"),
+                if outcome == "service-managed" {
+                    "[updaters]\nmanual_service_restarts=[\"first.service\"]\n"
+                } else {
+                    ""
+                }
             ),
         )
         .unwrap();
@@ -417,6 +422,8 @@ policy_key="tool_update"
                 "service-quit" | "service-running-quit" => b"q",
                 "service-skip" | "service-warnings" => b"s",
                 "service-plain" => b"1 9\n2 2\n",
+                "service-managed" if ui == "plain" => b"1 9\n0\n",
+                "service-managed" => b"a\r",
                 _ => b"j \r",
             };
             master.write_all(keys).unwrap();
@@ -453,6 +460,7 @@ policy_key="tool_update"
         | "direct"
         | "nested"
         | "service-restart"
+        | "service-managed"
         | "service-confirmed"
         | "service-clean-rerun"
         | "service-warnings"
@@ -569,6 +577,7 @@ policy_key="tool_update"
         if matches!(
             outcome,
             "service-restart"
+                | "service-managed"
                 | "service-confirmed"
                 | "service-plain"
                 | "service-before-only"
@@ -583,6 +592,29 @@ policy_key="tool_update"
                 .unwrap();
             let rows = &section["rows"];
             assert_eq!(rows[0]["status"], "skipped");
+            if outcome == "service-managed" {
+                assert_eq!(rows[0]["name"], "first.service");
+                assert!(rows[0]["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("restart through the owning manager"));
+                if ui == "plain" {
+                    assert!(output
+                        .lines()
+                        .any(|line| line.contains("1  second.service")));
+                    assert!(!output.lines().any(|line| line.contains("1  first.service")));
+                } else {
+                    let request = events
+                        .lines()
+                        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                        .find(|event| event["kind"] == "service_restart_requested")
+                        .unwrap();
+                    assert_eq!(
+                        request["payload"]["units"],
+                        serde_json::json!(["second.service"])
+                    );
+                }
+            }
             assert_eq!(rows[2]["name"], "second.service");
             assert_eq!(
                 rows[2]["status"],
@@ -788,6 +820,15 @@ fn service_review_stays_in_dashboard_and_a_single_quit_settles() {
         journey_with_arch("dashboard", "async", outcome, Some(&provider));
     }
     journey_with_arch("plain", "async", "service-plain", Some(&provider));
+}
+
+#[test]
+fn service_review_never_directly_restarts_a_configured_manual_unit() {
+    let providers = TempDir::new().unwrap();
+    let provider = providers.path().join("arch-provider");
+    build_arch_fixture(&provider);
+    journey_with_arch("dashboard", "async", "service-managed", Some(&provider));
+    journey_with_arch("plain", "async", "service-managed", Some(&provider));
 }
 
 #[test]

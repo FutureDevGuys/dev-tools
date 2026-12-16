@@ -7,6 +7,16 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+pub(crate) fn is_service_unit_name(name: &str) -> bool {
+    name.ends_with(".service")
+        && name.len() > ".service".len()
+        && name.len() <= 255
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.:@-".contains(&byte))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostOs {
     Linux,

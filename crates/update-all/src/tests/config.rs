@@ -545,3 +545,30 @@ fn privilege_configuration_preserves_default_and_validates_new_modes() {
     let error = load_runtime_config(Some(config)).unwrap_err().to_string();
     assert!(error.contains("auto|required"), "{error}");
 }
+
+#[test]
+fn manual_service_restart_policy_accepts_only_exact_unit_names() {
+    let temp = TempDir::new().unwrap();
+    let config = temp.path().join("config.toml");
+    for (pattern, valid) in [
+        ("worker@main.service", true),
+        ("worker*.service", false),
+        ("-a.service", false),
+        ("../worker.service", false),
+        ("worker.socket", false),
+        (".service", false),
+    ] {
+        std::fs::write(
+            &config,
+            format!("[updaters]\nmanual_service_restarts = [\"{pattern}\"]\n"),
+        )
+        .unwrap();
+        assert_eq!(validate_config(Some(config.clone()), true).is_ok(), valid);
+        let runtime = load_runtime_config(Some(config.clone()));
+        assert_eq!(runtime.is_ok(), valid);
+        if let Ok(runtime) = runtime {
+            assert_eq!(runtime.updaters.manual_service_restarts.len(), 1);
+            assert!(runtime.updaters.manual_service_restarts.contains(pattern));
+        }
+    }
+}

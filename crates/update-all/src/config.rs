@@ -3,7 +3,8 @@ use crate::completions::registry::{Registry, RegistryProvider, RegistryTool};
 use crate::sections::normalize_task_selector;
 use crate::tasks::validate_catalog_task_order;
 use crate::updaters::{
-    builtin_catalog, builtin_windows_foundations, BuiltinReportParser, HostOs, PrivilegeMode,
+    builtin_catalog, builtin_windows_foundations, is_service_unit_name, BuiltinReportParser,
+    HostOs, PrivilegeMode,
 };
 use anyhow::{bail, Context, Result};
 use regex::Regex;
@@ -299,6 +300,7 @@ pub struct UpdaterConfig {
     pub run_all_detected: bool,
     pub include: BTreeSet<String>,
     pub exclude: BTreeSet<String>,
+    pub manual_service_restarts: BTreeSet<String>,
     pub privilege_mode: PrivilegeMode,
     pub custom_tasks: BTreeMap<String, UpdaterTaskConfig>,
     pub bootstrap: BootstrapConfig,
@@ -441,6 +443,7 @@ struct FileUpdaterConfig {
     run_all_detected: Option<bool>,
     include: Option<Vec<String>>,
     exclude: Option<Vec<String>>,
+    manual_service_restarts: Option<Vec<String>>,
     privilege_mode: Option<String>,
     catalogs: Option<Vec<PathBuf>>,
     tasks: Option<BTreeMap<String, FileUpdaterTaskConfig>>,
@@ -1809,6 +1812,7 @@ pub fn load_runtime_config(config_path_cli: Option<PathBuf>) -> Result<RuntimeCo
         run_all_detected,
         include,
         exclude,
+        manual_service_restarts,
         privilege_mode: _,
         catalogs,
         tasks,
@@ -1945,6 +1949,7 @@ pub fn load_runtime_config(config_path_cli: Option<PathBuf>) -> Result<RuntimeCo
             run_all_detected: run_all_detected.unwrap_or(true),
             include: configured_task_selectors(include),
             exclude: configured_task_selectors(exclude),
+            manual_service_restarts: configured_manual_service_restarts(manual_service_restarts)?,
             privilege_mode,
             custom_tasks,
             bootstrap: BootstrapConfig {
@@ -1991,7 +1996,23 @@ fn configured_task_selectors(values: Option<Vec<String>>) -> BTreeSet<String> {
         .collect()
 }
 
+fn configured_manual_service_restarts(values: Option<Vec<String>>) -> Result<BTreeSet<String>> {
+    values
+        .unwrap_or_default()
+        .into_iter()
+        .map(|unit| {
+            if !is_service_unit_name(&unit) {
+                bail!(
+                    "updaters.manual_service_restarts requires exact systemd .service unit names"
+                );
+            }
+            Ok(unit)
+        })
+        .collect()
+}
+
 fn validate_config_catalogs(path: Option<&Path>, updaters: FileUpdaterConfig) -> Result<()> {
+    configured_manual_service_restarts(updaters.manual_service_restarts)?;
     let tasks = parse_custom_tasks(collect_updater_task_configs(
         path,
         updaters.catalogs,

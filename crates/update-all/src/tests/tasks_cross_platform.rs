@@ -78,6 +78,7 @@ fn build_task_specs_accepts_exact_rust_task_ids() {
         run_all_detected: false,
         include: BTreeSet::new(),
         exclude: BTreeSet::new(),
+        manual_service_restarts: BTreeSet::new(),
         privilege_mode: crate::updaters::PrivilegeMode::PromptTty,
         custom_tasks: BTreeMap::new(),
         bootstrap: BootstrapConfig {
@@ -135,6 +136,7 @@ fn build_task_specs_allows_config_exclude_to_prune_direct_only_selector_without_
         run_all_detected: false,
         include: BTreeSet::new(),
         exclude: BTreeSet::from(["builtin/go".to_string()]),
+        manual_service_restarts: BTreeSet::new(),
         privilege_mode: crate::updaters::PrivilegeMode::PromptTty,
         custom_tasks: BTreeMap::new(),
         bootstrap: BootstrapConfig {
@@ -178,6 +180,7 @@ fn build_task_specs_allows_config_exclude_to_prune_exact_only_selector() {
         run_all_detected: false,
         include: BTreeSet::new(),
         exclude: BTreeSet::from(["builtin/rustup".to_string(), "builtin/cargo".to_string()]),
+        manual_service_restarts: BTreeSet::new(),
         privilege_mode: crate::updaters::PrivilegeMode::PromptTty,
         custom_tasks: BTreeMap::new(),
         bootstrap: BootstrapConfig {
@@ -370,6 +373,7 @@ fn custom_uv_task_is_not_suppressed_by_builtin_windows_skip_rule() {
         run_all_detected: false,
         include: BTreeSet::from(["uv".to_string()]),
         exclude: BTreeSet::new(),
+        manual_service_restarts: BTreeSet::new(),
         privilege_mode: crate::updaters::PrivilegeMode::PromptTty,
         custom_tasks,
         bootstrap: BootstrapConfig {
@@ -4837,6 +4841,7 @@ fn build_task_specs_runs_arch_update_services_last_after_yay() {
         run_all_detected: true,
         include: BTreeSet::new(),
         exclude: BTreeSet::new(),
+        manual_service_restarts: BTreeSet::new(),
         privilege_mode: crate::updaters::PrivilegeMode::PromptTty,
         custom_tasks: BTreeMap::new(),
         bootstrap: BootstrapConfig {
@@ -4880,6 +4885,7 @@ fn build_task_specs_does_not_block_arch_update_services_on_language_tasks() {
         run_all_detected: true,
         include: BTreeSet::new(),
         exclude: BTreeSet::new(),
+        manual_service_restarts: BTreeSet::new(),
         privilege_mode: crate::updaters::PrivilegeMode::PromptTty,
         custom_tasks: BTreeMap::new(),
         bootstrap: BootstrapConfig {
@@ -4932,6 +4938,7 @@ fn build_task_specs_keeps_explicit_pacman_when_yay_skip_rule_matches() {
         run_all_detected: true,
         include: BTreeSet::new(),
         exclude: BTreeSet::new(),
+        manual_service_restarts: BTreeSet::new(),
         privilege_mode: crate::updaters::PrivilegeMode::PromptTty,
         custom_tasks: BTreeMap::new(),
         bootstrap: BootstrapConfig {
@@ -4972,6 +4979,7 @@ fn build_task_specs_skips_arch_update_services_without_required_selected_yay() {
         run_all_detected: true,
         include: BTreeSet::new(),
         exclude: BTreeSet::new(),
+        manual_service_restarts: BTreeSet::new(),
         privilege_mode: crate::updaters::PrivilegeMode::PromptTty,
         custom_tasks: BTreeMap::new(),
         bootstrap: BootstrapConfig {
@@ -5012,6 +5020,7 @@ fn build_task_specs_only_system_does_not_bypass_required_selected_any() {
         run_all_detected: true,
         include: BTreeSet::new(),
         exclude: BTreeSet::new(),
+        manual_service_restarts: BTreeSet::new(),
         privilege_mode: crate::updaters::PrivilegeMode::PromptTty,
         custom_tasks: BTreeMap::new(),
         bootstrap: BootstrapConfig {
@@ -5052,6 +5061,7 @@ fn build_task_specs_run_all_detected_false_does_not_materialize_legacy_npm_pipx(
         run_all_detected: false,
         include: BTreeSet::new(),
         exclude: BTreeSet::new(),
+        manual_service_restarts: BTreeSet::new(),
         privilege_mode: crate::updaters::PrivilegeMode::PromptTty,
         custom_tasks: BTreeMap::new(),
         bootstrap: BootstrapConfig {
@@ -5140,6 +5150,7 @@ fn build_task_specs_expands_selected_category_dependencies() {
         run_all_detected: true,
         include: BTreeSet::new(),
         exclude: BTreeSet::new(),
+        manual_service_restarts: BTreeSet::new(),
         privilege_mode: crate::updaters::PrivilegeMode::PromptTty,
         custom_tasks,
         bootstrap: BootstrapConfig {
@@ -5232,6 +5243,7 @@ fn build_task_specs_expands_after_selected_as_ordering_only() {
         run_all_detected: true,
         include: BTreeSet::new(),
         exclude: BTreeSet::new(),
+        manual_service_restarts: BTreeSet::new(),
         privilege_mode: crate::updaters::PrivilegeMode::PromptTty,
         custom_tasks,
         bootstrap: BootstrapConfig {
@@ -5285,6 +5297,7 @@ fn build_task_specs_keeps_explicit_windows_system_ids_when_only_disables_section
         run_all_detected: true,
         include: BTreeSet::new(),
         exclude: BTreeSet::new(),
+        manual_service_restarts: BTreeSet::new(),
         privilege_mode: crate::updaters::PrivilegeMode::PromptTty,
         custom_tasks: BTreeMap::new(),
         bootstrap: BootstrapConfig {
@@ -5343,6 +5356,7 @@ fn bootstrap_enabled_includes_windows_foundations_task() {
         run_all_detected: false,
         include: BTreeSet::new(),
         exclude: BTreeSet::new(),
+        manual_service_restarts: BTreeSet::new(),
         privilege_mode: crate::updaters::PrivilegeMode::PromptTty,
         custom_tasks: BTreeMap::new(),
         bootstrap: BootstrapConfig {
@@ -5380,6 +5394,7 @@ fn exact_winget_scope_ids_select_both_tasks() {
         run_all_detected: true,
         include: BTreeSet::new(),
         exclude: BTreeSet::new(),
+        manual_service_restarts: BTreeSet::new(),
         privilege_mode: crate::updaters::PrivilegeMode::PromptTty,
         custom_tasks: BTreeMap::new(),
         bootstrap: BootstrapConfig {
