@@ -537,40 +537,69 @@ pub(crate) fn command_candidate_is_available(
     .is_ok()
 }
 
-fn command_task_is_available(kind: &BuiltinTaskKind, host_os: HostOs) -> bool {
-    let BuiltinTaskKind::Command {
-        program,
-        command_candidates,
-        ..
-    } = kind
-    else {
-        return false;
-    };
+/// A local preview may locate candidate programs, but never launch their probes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DetectionMode {
+    ExecuteProbes,
+    LocalOnly,
+}
 
-    command_program_path(program, host_os).is_some()
-        || command_candidates
-            .iter()
-            .any(|candidate| command_candidate_is_available(candidate, host_os))
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Availability {
+    Present,
+    Absent,
+    ProbeDeferred,
+}
+
+pub(crate) fn command_availability(
+    program: &str,
+    candidates: &[BuiltinCommandCandidate],
+    host_os: HostOs,
+    mode: DetectionMode,
+) -> Availability {
+    if command_program_path(program, host_os).is_some() {
+        return Availability::Present;
+    }
+    let mut availability = Availability::Absent;
+    for candidate in candidates {
+        match mode {
+            DetectionMode::ExecuteProbes if command_candidate_is_available(candidate, host_os) => {
+                return Availability::Present;
+            }
+            DetectionMode::LocalOnly
+                if command_program_path(&candidate.program, host_os).is_some() =>
+            {
+                if candidate.probe_args.is_empty() {
+                    return Availability::Present;
+                }
+                availability = Availability::ProbeDeferred;
+            }
+            _ => {}
+        }
+    }
+    availability
 }
 
 fn detect_matches(task: &BuiltinTask, host_os: HostOs) -> bool {
-    detect_matches_with_options(task, host_os, false)
+    detect_matches_with_options(task, host_os, false, DetectionMode::ExecuteProbes)
+        == Availability::Present
 }
 
 fn detect_matches_with_options(
     task: &BuiltinTask,
     host_os: HostOs,
     ignore_skip_rules: bool,
-) -> bool {
+    mode: DetectionMode,
+) -> Availability {
     if !ignore_skip_rules && task_skip_rule_matches(task, host_os) {
-        return false;
+        return Availability::Absent;
     }
     if !task
         .detect_all
         .iter()
         .all(|bin| detect_present(bin, host_os))
     {
-        return false;
+        return Availability::Absent;
     }
     if matches!(host_os, HostOs::Windows)
         && !task
@@ -578,13 +607,20 @@ fn detect_matches_with_options(
             .iter()
             .all(|bin| detect_present(bin, host_os))
     {
-        return false;
+        return Availability::Absent;
     }
 
     match task.detect_mode {
-        BuiltinDetectionMode::Always => return true,
+        BuiltinDetectionMode::Always => return Availability::Present,
         BuiltinDetectionMode::CommandAvailable => {
-            return command_task_is_available(&task.kind, host_os);
+            return match &task.kind {
+                BuiltinTaskKind::Command {
+                    program,
+                    command_candidates,
+                    ..
+                } => command_availability(program, command_candidates, host_os, mode),
+                _ => Availability::Absent,
+            };
         }
         BuiltinDetectionMode::AnyPresent => {}
     }
@@ -594,9 +630,9 @@ fn detect_matches_with_options(
         .iter()
         .any(|bin| detect_present(bin, host_os))
     {
-        return false;
+        return Availability::Absent;
     }
-    true
+    Availability::Present
 }
 
 fn task_skip_rule_matches(task: &BuiltinTask, host_os: HostOs) -> bool {
@@ -621,12 +657,19 @@ pub fn detected_builtin_tasks(host_os: HostOs) -> Result<Vec<BuiltinTask>> {
 pub(crate) fn detected_builtin_tasks_with_skip_overrides(
     host_os: HostOs,
     explicit_task_ids: &BTreeSet<String>,
-) -> Result<Vec<BuiltinTask>> {
+    mode: DetectionMode,
+) -> Result<Vec<(BuiltinTask, Availability)>> {
     Ok(builtin_catalog()?
         .into_iter()
         .filter(|task| os_matches(task, host_os))
-        .filter(|task| {
-            detect_matches_with_options(task, host_os, explicit_task_ids.contains(&task.id))
+        .filter_map(|task| {
+            let state = detect_matches_with_options(
+                &task,
+                host_os,
+                explicit_task_ids.contains(&task.id),
+                mode,
+            );
+            (state != Availability::Absent).then_some((task, state))
         })
         .collect())
 }

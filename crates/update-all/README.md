@@ -137,3 +137,7 @@ filesystem snapshot or protection against adversarial parent-directory races.
 Reported storage exhaustion (ENOSPC, EDQUOT or explicit supported disk/quota messages) stops automatic command retries and further NPM recovery. Partial package changes may remain: inspect the affected prefix/cache/temp filesystem and package state before explicitly retrying. This is reported-error handling, not a free-space guarantee or automatic cleanup.
 
 Update All no longer deletes hidden NPM directories just because their names resemble temporary staging. They may contain retained package data, even when a canonical package also exists. A bounded advisory reports observed entries without claiming they are stale or recoverable; review conflicts explicitly. NPM's own authorized update behavior is unchanged, and Update All does not automatically restore retained copies.
+
+### Local task preview
+
+Run `update-all --config PATH --only CATEGORY plan` to print the tentative task list and its dependency edges as JSON. Configuration, selection and bootstrap flags go before `plan`; ordinary execution options do not apply. The command does not launch tasks or detection probes, asks for no privileges, writes no run or preferences, and does not check remote sources. A candidate whose local executable needs a probe is shown as deferred. Freshness is unknown: neither a short preview nor an empty preview means the ordinary update run has no work.

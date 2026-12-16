@@ -20,12 +20,12 @@ use crate::ui::{
     TaskPresentation, TaskState, UiControlEvent, UiModeResolved, RUN_LOG_SCOPE,
 };
 use crate::updaters::{
-    builtin_windows_foundations, command_candidate_is_available, command_program_path,
-    detected_builtin_tasks, detected_builtin_tasks_with_skip_overrides, BuiltinCommandCandidate,
-    BuiltinFoundationCommand, BuiltinManagedExecutor, BuiltinPreCommand, BuiltinReportCommand,
-    BuiltinReportCommandWhen, BuiltinReportParser, BuiltinReportPattern, BuiltinScopedDelta,
-    BuiltinStateReportPattern, BuiltinTask, BuiltinTaskKind, BuiltinWindowsFoundation, HostOs,
-    PrivilegeMode,
+    builtin_windows_foundations, command_availability, command_candidate_is_available,
+    command_program_path, detected_builtin_tasks, detected_builtin_tasks_with_skip_overrides,
+    Availability, BuiltinCommandCandidate, BuiltinFoundationCommand, BuiltinManagedExecutor,
+    BuiltinPreCommand, BuiltinReportCommand, BuiltinReportCommandWhen, BuiltinReportParser,
+    BuiltinReportPattern, BuiltinScopedDelta, BuiltinStateReportPattern, BuiltinTask,
+    BuiltinTaskKind, BuiltinWindowsFoundation, DetectionMode, HostOs, PrivilegeMode,
 };
 use crate::util::cancel;
 use crate::util::lockfile::{try_acquire_pid_lock, PidLockOptions, ScopedFileLock};
@@ -9476,6 +9476,72 @@ fn build_task_specs(
     host_os: &HostOs,
     updater_cfg: &UpdaterConfig,
 ) -> Result<Vec<TaskSpec>> {
+    let mut deferred = BTreeSet::new();
+    build_task_specs_with_detection(
+        flags,
+        host_os,
+        updater_cfg,
+        DetectionMode::ExecuteProbes,
+        &mut deferred,
+    )
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct LocalPlanTask {
+    id: String,
+    category: String,
+    detection: &'static str,
+    freshness: &'static str,
+    depends_on: Vec<String>,
+    after: Vec<String>,
+}
+
+pub(crate) fn local_plan(
+    flags: &Sections,
+    host_os: &HostOs,
+    updater_cfg: &UpdaterConfig,
+) -> Result<Vec<LocalPlanTask>> {
+    let mut deferred = BTreeSet::new();
+    let specs = build_task_specs_with_detection(
+        flags,
+        host_os,
+        updater_cfg,
+        DetectionMode::LocalOnly,
+        &mut deferred,
+    )?;
+    Ok(specs
+        .into_iter()
+        .map(|spec| {
+            let (after, depends_on): (Vec<_>, Vec<_>) = spec
+                .depends_on
+                .into_iter()
+                .partition(|dependency| is_ordering_dependency(dependency));
+            LocalPlanTask {
+                detection: if deferred.contains(&spec.id) {
+                    "probe_deferred"
+                } else {
+                    "locally_detected"
+                },
+                freshness: "unknown",
+                id: spec.id,
+                category: spec.category,
+                depends_on,
+                after: after
+                    .into_iter()
+                    .map(|dependency| dependency_task_id(&dependency).to_string())
+                    .collect(),
+            }
+        })
+        .collect())
+}
+
+fn build_task_specs_with_detection(
+    flags: &Sections,
+    host_os: &HostOs,
+    updater_cfg: &UpdaterConfig,
+    mode: DetectionMode,
+    deferred: &mut BTreeSet<String>,
+) -> Result<Vec<TaskSpec>> {
     let mut specs: Vec<TaskSpec> = Vec::new();
     let only_requested_raw = flags.only.clone().unwrap_or_default();
     let only_requested = only_requested_raw;
@@ -9506,8 +9572,8 @@ fn build_task_specs(
     }
 
     for target_os in detection_targets {
-        for detected in
-            detected_builtin_tasks_with_skip_overrides(target_os, &explicit_builtin_task_ids)?
+        for (detected, availability) in
+            detected_builtin_tasks_with_skip_overrides(target_os, &explicit_builtin_task_ids, mode)?
         {
             record_selected_dependency_rule(
                 &mut selected_dependency_excludes_by_id,
@@ -9536,6 +9602,9 @@ fn build_task_specs(
             if !updater_cfg.run_all_detected && !explicitly_included && !explicitly_requested {
                 continue;
             }
+            if availability == Availability::ProbeDeferred {
+                deferred.insert(detected.id.clone());
+            }
             specs.push(builtin_to_task_spec(
                 detected,
                 include_windows_bridge && target_os == HostOs::Windows,
@@ -9548,7 +9617,8 @@ fn build_task_specs(
             continue;
         }
         if let Some(custom) = updater_cfg.custom_tasks.get(include_id) {
-            if let Some(spec) = custom_to_task_spec(custom, host_os) {
+            if let Some(spec) = custom_to_task_spec_with_detection(custom, host_os, mode, deferred)
+            {
                 record_selected_dependency_rule(
                     &mut selected_dependency_excludes_by_id,
                     &custom.id,
@@ -9582,7 +9652,7 @@ fn build_task_specs(
         if specs.iter().any(|s| s.id == custom.id) {
             continue;
         }
-        if let Some(spec) = custom_to_task_spec(custom, host_os) {
+        if let Some(spec) = custom_to_task_spec_with_detection(custom, host_os, mode, deferred) {
             record_selected_dependency_rule(
                 &mut selected_dependency_excludes_by_id,
                 &custom.id,
@@ -10007,7 +10077,22 @@ fn task_system_order_rank(id: &str) -> u16 {
         .unwrap_or(20)
 }
 
+#[cfg(test)]
 fn custom_to_task_spec(custom: &UpdaterTaskConfig, host_os: &HostOs) -> Option<TaskSpec> {
+    custom_to_task_spec_with_detection(
+        custom,
+        host_os,
+        DetectionMode::ExecuteProbes,
+        &mut BTreeSet::new(),
+    )
+}
+
+fn custom_to_task_spec_with_detection(
+    custom: &UpdaterTaskConfig,
+    host_os: &HostOs,
+    mode: DetectionMode,
+    deferred: &mut BTreeSet<String>,
+) -> Option<TaskSpec> {
     let custom = expand_custom_runtime_tokens(custom, *host_os);
     if !custom.enabled {
         return None;
@@ -10058,8 +10143,17 @@ fn custom_to_task_spec(custom: &UpdaterTaskConfig, host_os: &HostOs) -> Option<T
             }
         }
         UpdaterDetectionMode::CommandAvailable => {
-            if !custom_command_available(&custom, *host_os) {
-                return None;
+            match command_availability(
+                &custom.command,
+                &custom_command_candidates(&custom.command_candidates),
+                *host_os,
+                mode,
+            ) {
+                Availability::Absent => return None,
+                Availability::ProbeDeferred => {
+                    deferred.insert(custom.id.clone());
+                }
+                Availability::Present => {}
             }
         }
         UpdaterDetectionMode::Always => {}
@@ -10219,13 +10313,6 @@ fn expand_custom_runtime_tokens(custom: &UpdaterTaskConfig, host_os: HostOs) -> 
 
 fn custom_probe_present(probe: &str, host_os: HostOs) -> bool {
     command_program_path(probe, host_os).is_some()
-}
-
-fn custom_command_available(custom: &UpdaterTaskConfig, host_os: HostOs) -> bool {
-    command_program_path(&custom.command, host_os).is_some()
-        || custom_command_candidates(&custom.command_candidates)
-            .iter()
-            .any(|candidate| command_candidate_is_available(candidate, host_os))
 }
 
 fn custom_command_candidates(
