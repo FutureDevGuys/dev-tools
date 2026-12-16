@@ -696,6 +696,35 @@ pub fn run_bounded_command_with_public_input_and_cancellation(
     input: &[u8],
     cancelled: &AtomicBool,
 ) -> std::result::Result<BoundedCommandOutput, BoundedCommandError> {
+    run_bounded_command_with_public_input_using(request, input, cancelled, stage_public_input)
+}
+
+/// Linux bounded public input with anonymous, sealed descriptor storage.
+///
+/// Never consults the process's temporary-directory selection. Input is
+/// still explicitly public and size-bound, and the standard runner owns
+/// cancellation, capture, and descendant cleanup. If anonymous staging is
+/// unavailable, return an error without spawning or falling back to disk.
+#[cfg(target_os = "linux")]
+pub fn run_bounded_command_with_anonymous_public_input_and_cancellation(
+    request: &BoundedCommand<'_>,
+    input: &[u8],
+    cancelled: &AtomicBool,
+) -> std::result::Result<BoundedCommandOutput, BoundedCommandError> {
+    run_bounded_command_with_public_input_using(
+        request,
+        input,
+        cancelled,
+        stage_anonymous_public_input,
+    )
+}
+
+fn run_bounded_command_with_public_input_using(
+    request: &BoundedCommand<'_>,
+    input: &[u8],
+    cancelled: &AtomicBool,
+    stage: fn(&[u8]) -> io::Result<fs::File>,
+) -> std::result::Result<BoundedCommandOutput, BoundedCommandError> {
     validate_bounded_command(request)?;
     if input.len() > MAX_PUBLIC_INPUT_LIMIT {
         return Err(BoundedCommandError::new(
@@ -710,12 +739,13 @@ pub fn run_bounded_command_with_public_input_and_cancellation(
     if let Some(cwd) = request.cwd {
         command.current_dir(cwd);
     }
-    run_prepared_bounded_command_with_public_input_and_cancellation(
+    run_prepared_bounded_command_with_public_input_using(
         &mut command,
         input,
         request.timeout,
         request.output_limit,
         cancelled,
+        stage,
     )
 }
 
@@ -753,6 +783,24 @@ pub fn run_prepared_bounded_command_with_public_input_and_cancellation(
     output_limit: usize,
     cancelled: &AtomicBool,
 ) -> std::result::Result<BoundedCommandOutput, BoundedCommandError> {
+    run_prepared_bounded_command_with_public_input_using(
+        command,
+        input,
+        timeout,
+        output_limit,
+        cancelled,
+        stage_public_input,
+    )
+}
+
+fn run_prepared_bounded_command_with_public_input_using(
+    command: &mut Command,
+    input: &[u8],
+    timeout: Duration,
+    output_limit: usize,
+    cancelled: &AtomicBool,
+    stage: fn(&[u8]) -> io::Result<fs::File>,
+) -> std::result::Result<BoundedCommandOutput, BoundedCommandError> {
     validate_resource_limits(timeout, output_limit)?;
     if input.len() > MAX_PUBLIC_INPUT_LIMIT {
         return Err(BoundedCommandError::new(
@@ -762,13 +810,7 @@ pub fn run_prepared_bounded_command_with_public_input_and_cancellation(
     if cancelled.load(Ordering::Acquire) {
         return Err(BoundedCommandError::new(BoundedCommandErrorKind::Cancelled));
     }
-    let mut input_file = tempfile::tempfile().map_err(|source| {
-        BoundedCommandError::with_source(BoundedCommandErrorKind::InvalidPublicInput, source)
-    })?;
-    input_file.write_all(input).map_err(|source| {
-        BoundedCommandError::with_source(BoundedCommandErrorKind::InvalidPublicInput, source)
-    })?;
-    input_file.rewind().map_err(|source| {
+    let input_file = stage(input).map_err(|source| {
         BoundedCommandError::with_source(BoundedCommandErrorKind::InvalidPublicInput, source)
     })?;
     if cancelled.load(Ordering::Acquire) {
@@ -783,6 +825,32 @@ pub fn run_prepared_bounded_command_with_public_input_and_cancellation(
     );
     command.stdin(Stdio::null());
     result
+}
+
+fn write_public_input(mut file: fs::File, input: &[u8]) -> io::Result<fs::File> {
+    file.write_all(input)?;
+    file.rewind()?;
+    Ok(file)
+}
+
+fn stage_public_input(input: &[u8]) -> io::Result<fs::File> {
+    write_public_input(tempfile::tempfile()?, input)
+}
+
+#[cfg(target_os = "linux")]
+fn stage_anonymous_public_input(input: &[u8]) -> io::Result<fs::File> {
+    use rustix::fs::{fchmod, fcntl_add_seals, memfd_create, MemfdFlags, Mode, SealFlags};
+    let file = fs::File::from(memfd_create(
+        "dev-tools-public-stdin",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )?);
+    fchmod(&file, Mode::RUSR | Mode::WUSR)?;
+    let file = write_public_input(file, input)?;
+    fcntl_add_seals(
+        &file,
+        SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
+    )?;
+    Ok(file)
 }
 
 /// Run a caller-prepared command with bounded output and no cancellation.
