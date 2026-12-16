@@ -258,6 +258,7 @@ fn test_context(privilege_session: Arc<PrivilegeSession>) -> SyncContext {
             run_all_detected: false,
             include: BTreeSet::new(),
             exclude: BTreeSet::new(),
+            manual_service_restarts: BTreeSet::new(),
             privilege_mode: crate::updaters::PrivilegeMode::PromptTty,
             custom_tasks: BTreeMap::new(),
             bootstrap: BootstrapConfig {

@@ -63,6 +63,7 @@ scheduling, package-manager reconciliation, or run artifacts.
 | [0050](0050-structured-item-results.md) | Structured item results | proposed | pending |
 | [0051](0051-service-review.md) | Service restart review | accepted | verified |
 | [0052](0052-local-selection-preview.md) | Observational local task preview | proposed | pending |
+| [0053](0053-manual-service-restart-policy.md) | Manual service restart policy | proposed | pending |
 
 `proposed` plus `verification: pending` means code and automated gates exist,
 but the record's runtime acceptance has not passed. `accepted` requires

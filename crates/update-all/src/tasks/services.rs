@@ -56,13 +56,7 @@ fn inventory(output: &str) -> Result<BTreeMap<String, Findings>> {
                 .strip_prefix('\'')
                 .and_then(|s| s.strip_suffix('\''))
                 .context("incomplete service record")?;
-            if !unit.ends_with(".service")
-                || unit.len() > 255
-                || unit.starts_with('-')
-                || !unit
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"_.:@-".contains(&c))
-            {
+            if !crate::updaters::is_service_unit_name(unit) {
                 bail!("invalid service name in checkservices output");
             }
             let findings = rows.entry(unit.to_owned()).or_default();
@@ -141,6 +135,16 @@ fn display_manager(unit: &str) -> bool {
             | "lemurs.service"
             | "display-manager.service"
     )
+}
+
+fn manual_restart_reason(unit: &str, policy: &BTreeSet<String>) -> Option<&'static str> {
+    if display_manager(unit) {
+        Some("display manager needs manual attention after saving work")
+    } else if policy.contains(unit) {
+        Some("direct restart disabled by configuration; restart through the owning manager")
+    } else {
+        None
+    }
 }
 
 fn check(ctx: &SyncContext, id: &str) -> Result<()> {
@@ -276,9 +280,10 @@ pub(super) fn run(
             format!("{unit}: {}", findings.reason().description()),
         );
     }
+    let manual = &ctx.updater_config.manual_service_restarts;
     let eligible: Vec<_> = units
         .iter()
-        .filter(|(unit, _)| !display_manager(unit))
+        .filter(|(unit, _)| manual_restart_reason(unit, manual).is_none())
         .map(|(unit, findings)| ServiceRestartCandidate {
             unit: unit.clone(),
             reason: findings.reason(),
@@ -300,11 +305,8 @@ pub(super) fn run(
     for (unit, findings) in units {
         let mut before = None;
         let mut after = None;
-        let (status, note) = if display_manager(&unit) {
-            (
-                TaskReportStatus::Skipped,
-                "display manager needs manual attention after saving work".to_owned(),
-            )
+        let (status, note) = if let Some(reason) = manual_restart_reason(&unit, manual) {
+            (TaskReportStatus::Skipped, reason.to_owned())
         } else if selected.contains(&unit) {
             let mut restart = cmd.clone();
             restart.program = "systemctl".into();
