@@ -62,6 +62,7 @@ scheduling, package-manager reconciliation, or run artifacts.
 | [0049](0049-restart-dashboard-inactivity-window.md) | Restart dashboard inactivity review window | proposed | pending |
 | [0050](0050-structured-item-results.md) | Structured item results | proposed | pending |
 | [0051](0051-service-review.md) | Service restart review | accepted | verified |
+| [0052](0052-local-selection-preview.md) | Observational local task preview | proposed | pending |
 
 `proposed` plus `verification: pending` means code and automated gates exist,
 but the record's runtime acceptance has not passed. `accepted` requires

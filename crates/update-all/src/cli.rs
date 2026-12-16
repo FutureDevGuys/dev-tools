@@ -137,6 +137,8 @@ enum RunSubcommand {
     Rename(RenameCli),
     /// Print detected built-in updater tasks for the current host.
     List(ListCli),
+    /// Preview task selection using only local configuration and filesystem observations.
+    Plan,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -242,6 +244,54 @@ struct RenameCli {
 }
 
 impl RunCli {
+    fn run_local_plan(self) -> Result<()> {
+        if self.restart_after
+            || self.dashboard
+            || self.plain
+            || self.ui.is_some()
+            || self.jobs.is_some()
+            || self.engine_mode.is_some()
+            || self.fail_fast
+            || self.completions.is_some()
+            || self.completion_provider.is_some()
+            || self.debug_report
+        {
+            return Err(crate::InvalidPlan(
+                "plan accepts only configuration, selection, and bootstrap options".into(),
+            )
+            .into());
+        }
+        let start = std::time::Instant::now();
+        let runtime = load_runtime_config(self.config)
+            .map_err(|error| crate::InvalidPlan(format!("{error:#}")))?;
+        let config_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let flags = Sections::from_cli_selectors(&self.only, &self.exclude)?;
+        let mut updaters = runtime.updaters;
+        if self.bootstrap {
+            updaters.bootstrap.enabled = true;
+        }
+        let host = HostOs::current();
+        let tasks = crate::tasks::local_plan(&flags, &host, &updaters)
+            .map_err(|error| crate::InvalidPlan(format!("{error:#}")))?;
+        let report = serde_json::json!({
+            "schema": "update-all-local-plan-v1",
+            "mode": "local_preview",
+            "coverage": "partial",
+            "notice": "Local task selection only. Probes and refresh were not run; no currentness or task outcome is asserted.",
+            "host_os": host.as_str(),
+            "tasks": tasks,
+            "measurement": {
+                "config_ms": config_ms,
+                "selection_ms": (start.elapsed().as_secs_f64() * 1000.0 - config_ms),
+            }
+        });
+        let mut stdout = io::stdout().lock();
+        serde_json::to_writer_pretty(&mut stdout, &report).context("write local plan")?;
+        writeln!(&mut stdout).context("terminate local plan output")?;
+        stdout.flush().context("flush local plan output")?;
+        Ok(())
+    }
+
     pub fn run(mut self) -> Result<()> {
         if self.version {
             crate::ua_outln!("update-all {}", env!("CARGO_PKG_VERSION"));
@@ -269,6 +319,7 @@ impl RunCli {
             Some(RunSubcommand::Resume(cli)) => return cli.run(self.config),
             Some(RunSubcommand::Rename(cli)) => return cli.run(self.config),
             Some(RunSubcommand::List(cli)) => return cli.run(),
+            Some(RunSubcommand::Plan) => return self.run_local_plan(),
             None => {}
         }
 

@@ -1,5 +1,6 @@
 # Active work
 
+- **Update All local planner**, branch `perf/update-all-local-plan` (ADR 0052): additive process-free selection, not a fast ordinary run. Pending fresh review, provider-owned evidence classification and comparative native process-to-settled-report / dashboard-to-dismiss acceptance.
 - Update All generic lock diagnostics, PR #116: source and controlled Linux CLI validation pass. One socket fixture remains blocked by the cloud sandbox and fails identically on baseline. Release and desktop installation remain pending; no installed product changed.
 
 - **Dev Auth 0.5.6.** #105's lifecycle fixes merged in #124 (ADR 0144), after an independent review and a re-review. Remaining:
