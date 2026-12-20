@@ -44,9 +44,12 @@ fn main() {
                 let path = entry.path();
                 if !path.join("SKILL.md").is_file() { continue; }
                 let name = entry.file_name().into_string().unwrap();
-                let claude = root.join(".claude/skills").join(&name);
-                let visible = fs::canonicalize(&claude).ok() == fs::canonicalize(&path).ok();
-                items.push(format!("{{\"name\":{},\"path\":{},\"agents\":[{}]}}", quoted(&name), quoted(path.to_str().unwrap()), if visible { "\"claude-code\"" } else { "" }));
+                let agents = [(".claude/skills", "claude-code"), (".gemini/config/skills", "Antigravity")]
+                    .iter()
+                    .filter(|(dir, _)| fs::canonicalize(root.join(dir).join(&name)).ok() == fs::canonicalize(&path).ok())
+                    .map(|(_, agent)| quoted(agent))
+                    .collect::<Vec<_>>().join(",");
+                items.push(format!("{{\"name\":{},\"path\":{},\"agents\":[{}]}}", quoted(&name), quoted(path.to_str().unwrap()), agents));
             }
             let app = home.join(".codex/plugins/cache/example/skills/app-bundled");
             if app.join("SKILL.md").is_file() {

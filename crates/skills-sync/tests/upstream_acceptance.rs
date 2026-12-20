@@ -118,11 +118,7 @@ fn run(program: &str, prefix: &[&str], home: &Path, cwd: &Path, args: &[&str]) -
     output.stdout
 }
 
-#[test]
-#[ignore = "requires SKILLS_SYNC_ACCEPTANCE_NODE and SKILLS_SYNC_ACCEPTANCE_CLI for a real released upstream CLI"]
-fn real_upstream_updates_restores_and_repairs_without_expanding_selection() {
-    let node = std::env::var("SKILLS_SYNC_ACCEPTANCE_NODE").expect("explicit Node executable");
-    let cli = std::env::var("SKILLS_SYNC_ACCEPTANCE_CLI").expect("explicit upstream cli.mjs");
+fn acceptance_binary() -> String {
     let binary = std::env::var_os("SKILLS_SYNC_ACCEPTANCE_BINARY")
         .map(|path| path.into_string().expect("UTF-8 product executable"))
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_skills-sync").to_owned());
@@ -130,6 +126,15 @@ fn real_upstream_updates_restores_and_repairs_without_expanding_selection() {
         Path::new(&binary).is_absolute(),
         "absolute product executable"
     );
+    binary
+}
+
+#[test]
+#[ignore = "requires SKILLS_SYNC_ACCEPTANCE_NODE and SKILLS_SYNC_ACCEPTANCE_CLI for a real released upstream CLI"]
+fn real_upstream_updates_restores_and_repairs_without_expanding_selection() {
+    let node = std::env::var("SKILLS_SYNC_ACCEPTANCE_NODE").expect("explicit Node executable");
+    let cli = std::env::var("SKILLS_SYNC_ACCEPTANCE_CLI").expect("explicit upstream cli.mjs");
+    let binary = acceptance_binary();
     let server = Server::new();
     let fixture = tempfile::tempdir().unwrap();
     let home = fixture.path();
@@ -274,4 +279,71 @@ fn real_upstream_updates_restores_and_repairs_without_expanding_selection() {
     assert!(fs::read_to_string(&tracked).unwrap().contains("revision 2"));
     assert_eq!(fs::read(&lock).unwrap(), accepted_lock);
     assert!(!cwd.join(".agents/skills/new-from-source").exists());
+}
+
+#[test]
+#[ignore = "requires SKILLS_SYNC_ACCEPTANCE_NODE and SKILLS_SYNC_ACCEPTANCE_CLI for skills 1.11.0"]
+fn real_antigravity_skill_update_and_link_repair() {
+    let node = std::env::var("SKILLS_SYNC_ACCEPTANCE_NODE").unwrap();
+    let cli = std::env::var("SKILLS_SYNC_ACCEPTANCE_CLI").unwrap();
+    let binary = acceptance_binary();
+    let server = Server::new();
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture.path();
+    let cwd = home.join("project");
+    fs::create_dir(&cwd).unwrap();
+    let version = run(&node, &[&cli], home, &cwd, &["--version"]);
+    assert_eq!(String::from_utf8_lossy(&version).trim(), "1.11.0");
+    run(
+        &node,
+        &[&cli],
+        home,
+        &cwd,
+        &[
+            "add",
+            &server.url,
+            "-g",
+            "-y",
+            "--agent",
+            "codex",
+            "antigravity",
+            "--skill",
+            "tracked",
+        ],
+    );
+    let link = home.join(".gemini/config/skills/tracked");
+    let skill = link.join("SKILL.md");
+    assert!(fs::read_to_string(&skill).unwrap().contains("revision 1"));
+    let provider = format!("'{node}' '{cli}'");
+    let lock = home.join(".agents/.skill-lock.json");
+    let args = [
+        "--global",
+        "--global-lock-file",
+        lock.to_str().unwrap(),
+        "--json",
+        "--skills-cmd",
+        &provider,
+        "--agent",
+        "antigravity",
+        "--adopt-policy",
+        "off",
+    ];
+    server.revision.store(2, Ordering::Release);
+    run(&binary, &[], home, &cwd, &[&["sync"][..], &args].concat());
+    assert!(fs::read_to_string(&skill).unwrap().contains("revision 2"));
+    fs::remove_file(&link).unwrap();
+    for _ in 0..2 {
+        run(
+            &binary,
+            &[],
+            home,
+            &cwd,
+            &[&["repair", "--link-policy", "off"][..], &args].concat(),
+        );
+        assert_eq!(
+            link.canonicalize().unwrap(),
+            home.join(".agents/skills/tracked")
+        );
+        assert!(fs::read_to_string(&skill).unwrap().contains("revision 2"));
+    }
 }
