@@ -1,5 +1,7 @@
 # Active work
 
+- **Antigravity skill links** on `fix/agy-skills` await cross-family review and a signed Skills Sync release. Linux acceptance with npm skills 1.11.0 passes on the branch and fails with installed 0.2.0.
+
 - **Update All local planner**, branch `perf/update-all-local-plan` (ADR 0052): additive process-free selection, not a fast ordinary run. Pending fresh review, provider-owned evidence classification and comparative native process-to-settled-report / dashboard-to-dismiss acceptance.
 - Update All generic lock diagnostics, PR #116: source and controlled Linux CLI validation pass. One socket fixture remains blocked by the cloud sandbox and fails identically on baseline. Release and desktop installation remain pending; no installed product changed.
 

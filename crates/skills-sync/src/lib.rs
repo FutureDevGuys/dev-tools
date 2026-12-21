@@ -1123,11 +1123,10 @@ impl App {
                 continue;
             }
             let missing_agents = if explicit_agents {
-                let installed_agents = installed_entry.agents.iter().collect::<BTreeSet<_>>();
                 agents
                     .iter()
                     .filter(|agent| {
-                        !(installed_agents.contains(agent)
+                        !(agent_visible(&installed_entry.agents, agent, scope)
                             || (scope == "global"
                                 && agent.as_str() == "codex"
                                 && Self::global_canonical_skill_visible_to_codex(
@@ -2026,7 +2025,7 @@ impl App {
                 let installed_skill = installed_by_slug.get(skill.slug.as_str());
                 for agent in &required_agents {
                     let visible = installed_skill.is_some_and(|entry| {
-                        entry.agents.iter().any(|visible| visible == agent)
+                        agent_visible(&entry.agents, agent, scope)
                             || (scope == "global"
                                 && agent == "codex"
                                 && Self::global_canonical_skill_visible_to_codex(
@@ -2870,6 +2869,8 @@ fn xdg_config_home(home: &Path) -> PathBuf {
         .unwrap_or_else(|| home.join(".config"))
 }
 
+const ANTIGRAVITY_SKILLS: &str = ".gemini/config/skills";
+
 fn discover_agent_dirs(home: &Path, custom_dirs: &[PathBuf]) -> Vec<AgentDir> {
     let config_home = xdg_config_home(home);
     let claude_home = std::env::var_os("CLAUDE_CONFIG_DIR")
@@ -2896,6 +2897,10 @@ fn discover_agent_dirs(home: &Path, custom_dirs: &[PathBuf]) -> Vec<AgentDir> {
         },
         AgentDir {
             label: "antigravity".to_string(),
+            path: home.join(ANTIGRAVITY_SKILLS),
+        },
+        AgentDir {
+            label: "antigravity-legacy".to_string(),
             path: home.join(".gemini/antigravity/skills"),
         },
         AgentDir {
@@ -2950,6 +2955,14 @@ fn codex_home_dir(home: &Path) -> PathBuf {
         .unwrap_or_else(|| home.join(".codex"))
 }
 
+// npm lists the CLI label only after its first run. Both names use the same global link.
+fn agent_visible(installed: &[String], requested: &str, scope: &str) -> bool {
+    let agy = |name: &str| matches!(name, "antigravity" | "antigravity-cli");
+    installed
+        .iter()
+        .any(|name| name == requested || (scope == "global" && agy(name) && agy(requested)))
+}
+
 fn agent_skill_dir(home: &Path, agent: &str) -> Option<AgentDir> {
     let config_home = xdg_config_home(home);
     let claude_home = std::env::var_os("CLAUDE_CONFIG_DIR")
@@ -2957,7 +2970,7 @@ fn agent_skill_dir(home: &Path, agent: &str) -> Option<AgentDir> {
         .unwrap_or_else(|| home.join(".claude"));
     let path = match agent {
         "amp" => config_home.join("agents/skills"),
-        "antigravity" => home.join(".gemini/antigravity/skills"),
+        "antigravity" | "antigravity-cli" => home.join(ANTIGRAVITY_SKILLS),
         "claude-code" => claude_home.join("skills"),
         "cline" => home.join(".agents/skills"),
         "codex" => home.join(".agents/skills"),

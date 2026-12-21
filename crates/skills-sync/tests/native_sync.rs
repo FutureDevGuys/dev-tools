@@ -655,3 +655,32 @@ fn repair_replaces_a_broken_agent_link_in_one_pass_without_upstream_add() {
         .is_file());
     assert!(!fixture.calls().contains("\"add\""));
 }
+
+#[test]
+fn antigravity_clients_share_one_global_link_and_repair_existing_links() {
+    for agents in [
+        vec!["antigravity"],
+        vec!["antigravity-cli"],
+        vec!["antigravity", "antigravity-cli"],
+    ] {
+        let fixture = Fixture::new();
+        let mut args = vec!["repair", "--adopt-policy", "off", "--link-policy", "off"];
+        for agent in agents {
+            args.extend(["--agent", agent]);
+        }
+        let link = fixture.home().join(".gemini/config/skills/tracked");
+        let expected = fixture.home().join(".agents/skills/tracked");
+        let result = fixture.payload(&args);
+        assert_eq!(result["applied_agent_repairs"].as_array().unwrap().len(), 1);
+        assert_eq!(fs::canonicalize(&link).unwrap(), expected);
+        assert!(!fixture.home().join(".gemini/antigravity").exists());
+        assert!(fixture.payload(&args)["planned_agent_repairs"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("missing", &link).unwrap();
+        fixture.payload(&args);
+        assert_eq!(fs::canonicalize(&link).unwrap(), expected);
+    }
+}
