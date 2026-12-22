@@ -10,6 +10,7 @@
 - [Dev Cache](dev-cache.md)
 - [sync-configs](sync-configs.md)
 - [skills-sync](skills-sync.md)
+- [port-guard](port-guard.md)
 - [Catalogs](catalogs.md)
 - [Release trust](release-trust.md)
 - [Release Admin](release-admin.md)

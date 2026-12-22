@@ -15,6 +15,7 @@ members = [
     "crates/dev-tools-release",
     "crates/dev-tools-secret",
     "crates/dev-tools-update",
+    "crates/port-guard",
     "crates/release-admin",
     "crates/skills-sync",
     "crates/sync-configs",

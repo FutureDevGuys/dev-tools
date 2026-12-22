@@ -1,0 +1,17 @@
+# Which ports to protect, and which devices may use them. See docs/port-guard.md in
+# https://github.com/FutureDevGuys/dev-tools for every option.
+#
+# Remove the leading "# " from the lines below and change them to match your setup,
+# then run: port-guard apply
+
+schema = "port-guard-config-v1"
+
+# [service.jellyfin]
+# ports = ["8096/tcp", "7359/udp"]
+
+# Lets one device or network reach the service. Repeat this block for more. Without
+# one, only this machine can. "ip -br address" lists your interfaces and networks.
+# [[allow]]
+# service = "jellyfin"
+# from = "192.168.1.0/24"
+# interface = "eth0"

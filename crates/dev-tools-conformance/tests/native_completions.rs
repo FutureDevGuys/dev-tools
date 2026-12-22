@@ -102,6 +102,7 @@ fn qualify(shell: &str, shell_key: &str) {
             "skills-sync" => ("lock repair --agent-link-p", "--agent-link-policy"),
             "release-admin" => ("root build --release-public-k", "--release-public-key"),
             "artifact-update" => ("config apply --ex", "--expect"),
+            "port-guard" => ("unit --exec", "--executable"),
             _ => panic!("add a product-owned nested probe for {}", product.name),
         };
         let mut probes = vec![

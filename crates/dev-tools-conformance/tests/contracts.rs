@@ -50,6 +50,11 @@ fn public_product_inventory_is_explicit_and_release_admin_is_planned() {
                 ProductLifecycle::Planned,
                 ProductStandardStage::BuildInfo,
             ),
+            (
+                "port-guard",
+                ProductLifecycle::Planned,
+                ProductStandardStage::BuildInfo,
+            ),
         ]
     );
 }
@@ -114,7 +119,7 @@ fn workspace_dependency_direction_is_enforced_from_cargo_metadata() {
     let report = audit_workspace_metadata(&workspace, &output.stdout).expect("audit metadata");
 
     assert!(report.is_conformant(), "{report:#?}");
-    assert_eq!(report.workspace_package_count, 18);
+    assert_eq!(report.workspace_package_count, 20);
     assert!(report.failures.is_empty());
 }
 

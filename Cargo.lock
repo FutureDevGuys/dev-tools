@@ -2646,6 +2646,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "port-guard"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "dev-tools-command",
+ "dev-tools-completion",
+ "dev-tools-conformance",
+ "dev-tools-installation",
+ "dev-tools-product",
+ "rustix",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tempfile",
+ "toml 1.1.4+spec-1.1.0",
+]
+
+[[package]]
 name = "portable-atomic"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

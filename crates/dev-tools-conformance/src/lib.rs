@@ -37,7 +37,7 @@ pub struct ProductDefinition {
     pub standard_stage: ProductStandardStage,
 }
 
-pub const PUBLIC_PRODUCTS: [ProductDefinition; 7] = [
+pub const PUBLIC_PRODUCTS: [ProductDefinition; 8] = [
     ProductDefinition {
         name: "update-all",
         lifecycle: ProductLifecycle::Current,
@@ -70,6 +70,11 @@ pub const PUBLIC_PRODUCTS: [ProductDefinition; 7] = [
     },
     ProductDefinition {
         name: "artifact-update",
+        lifecycle: ProductLifecycle::Planned,
+        standard_stage: ProductStandardStage::BuildInfo,
+    },
+    ProductDefinition {
+        name: "port-guard",
         lifecycle: ProductLifecycle::Planned,
         standard_stage: ProductStandardStage::BuildInfo,
     },

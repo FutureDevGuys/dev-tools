@@ -13,6 +13,7 @@ Dev Tools is a product workspace, not a package manager and not a workstation co
 | [`dev-cache`](docs/dev-cache.md) | Route and automatically maintain known disposable build caches on storage you select without moving source or deliverables. |
 | [`sync-configs`](docs/sync-configs.md) | Converge explicitly selected files, directories, and structured overlays from a trusted manifest. |
 | [`skills-sync`](docs/skills-sync.md) | Reconcile installed agent skills and their links from an explicit lock and provider selection. |
+| [`port-guard`](docs/port-guard.md) (planned) | Limit chosen ports on a Linux machine to approved devices, whatever its other firewall tools do. |
 | [`release-admin`](docs/release-admin.md) (planned) | Build, verify, sign, publish, and audit releases while preserving separate authority boundaries. |
 
 ## Installation
@@ -55,5 +56,5 @@ See the [product standard](docs/product-standard.md), [architecture decisions](d
 
 - Dev Tools does not choose personal packages, applications, host profiles, desktop policy, or private updater tasks.
 - It does not synchronize credentials, browser state, sessions, tunnels, or complete environment snapshots; `dev-auth` consumes only an already-enrolled bounded automation authority.
-- It does not install timers, daemons, watchers, scheduled tasks, or a background updater.
+- It does not install timers, daemons, watchers, scheduled tasks, or a background updater. `port-guard unit` prints a startup unit for you to install.
 - It does not silently adopt old product names, paths, or configuration.

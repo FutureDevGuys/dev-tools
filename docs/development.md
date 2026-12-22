@@ -24,6 +24,8 @@ The bounded v0.2 `gh-dev-auth` compatibility frontend remains release-frozen whi
 
 The managed v0.2 `git-dev-auth` grammar remains a rollback security boundary and accepts no new syntax. Dev-auth v0.3 instead forwards all Git argv within an admitted workload and narrows authority through the operating-system session, resolved resource entitlement, provider permissions, command-scoped credential/signing configuration, and terminal denial without human fallback. Platform claims require native routing and child tests; a Windows cross-compile or Wine run is useful implementation evidence but cannot replace current-user ACL, path identity, process isolation, Credential Manager, and named-pipe acceptance on native Windows.
 
+Port Guard's packet tests print `SKIPPED` and pass where unprivileged namespaces or their tools are missing. Set `PORT_GUARD_REQUIRE_SANDBOX=1` to make that a failure when checking a change to it.
+
 Validation command reference:
 
 ```sh
