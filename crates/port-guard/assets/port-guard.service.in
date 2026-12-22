@@ -1,0 +1,21 @@
+[Unit]
+Description=Limit guarded ports to approved devices
+DefaultDependencies=no
+RequiresMountsFor=@PATHS@
+# Load before any network comes up. Wait for the disk to become writable, and for nftables.service, which usually starts by clearing every table.
+After=systemd-remount-fs.service nftables.service
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=@APPLY@
+ExecReload=@APPLY@
+# The network waits for this unit, so it must not hang.
+TimeoutStartSec=30
+# There is no ExecStop on purpose: stopping this unit must not expose anything.
+
+[Install]
+WantedBy=sysinit.target

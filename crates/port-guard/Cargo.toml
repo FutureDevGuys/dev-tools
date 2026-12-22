@@ -1,0 +1,33 @@
+[package]
+name = "port-guard"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Limit chosen ports to approved devices, whatever other firewall tools do"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+clap = { version = "4", features = ["derive"] }
+dev-tools-command = { version = "0.1.1", path = "../dev-tools-command" }
+dev-tools-completion = { version = "0.1.0", path = "../dev-tools-completion" }
+dev-tools-installation = { version = "0.2.1", path = "../dev-tools-installation" }
+dev-tools-product = { version = "0.1.0", path = "../dev-tools-product" }
+rustix = { version = "1", features = ["process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+dev-tools-conformance = { path = "../dev-tools-conformance" }
+socket2 = { version = "0.6", features = ["all"] }
+tempfile = "3"
+
+[[bin]]
+name = "port-guard"
+path = "src/main.rs"
+
+# Has its own main, because it re-runs itself inside network namespaces.
+[[test]]
+name = "sandbox"
+harness = false

@@ -1,0 +1,10 @@
+# nftables.service clears every table when it stops, and usually when it starts or reloads. Put the guard straight back each time.
+# The leading dash means a problem with the guard can't take the main firewall down. The journal says so if it happens.
+[Unit]
+# Until then the disk can be read-only, and the guard couldn't keep its record.
+After=systemd-remount-fs.service
+
+[Service]
+ExecStartPost=-@APPLY@
+ExecReload=-@APPLY@
+ExecStopPost=-@APPLY@
