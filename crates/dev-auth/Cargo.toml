@@ -67,7 +67,7 @@ wait-timeout = "0.2"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 aes = "0.8"
-cbc = { version = "0.1", features = ["alloc"] }
+cbc = { version = "0.2", features = ["alloc"] }
 hkdf = "0.12"
 
 [[bin]]
