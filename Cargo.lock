@@ -1039,7 +1039,7 @@ dependencies = [
  "ed25519-dalek",
  "fs2",
  "futures-util",
- "hkdf 0.12.4",
+ "hkdf 0.13.0",
  "jsonwebtoken",
  "keyring",
  "nix 0.31.3",
