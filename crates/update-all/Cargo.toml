@@ -46,7 +46,7 @@ serde_jcs = "0.2"
 nix = { version = "0.31", default-features = false, features = ["process", "signal"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-vt100 = "0.16"
+vt100 = "0.18"
 
 [features]
 default = ["tui"]
