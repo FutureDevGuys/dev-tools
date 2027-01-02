@@ -1020,7 +1020,7 @@ dependencies = [
 name = "dev-auth"
 version = "0.5.10"
 dependencies = [
- "aes 0.8.4",
+ "aes 0.9.4",
  "anyhow",
  "base64 0.22.1",
  "cbc 0.1.2",
