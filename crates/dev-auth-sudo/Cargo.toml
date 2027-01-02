@@ -11,7 +11,7 @@ description = "Receipt-owned native sudo bridge for Dev Auth; not a standalone p
 crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["fs", "poll", "process", "socket", "time", "uio", "user"] }
+nix = { version = "0.32", default-features = false, features = ["fs", "poll", "process", "socket", "time", "uio", "user"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

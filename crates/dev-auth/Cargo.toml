@@ -60,7 +60,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["fs", "poll", "process", "signal", "socket", "term", "time", "uio", "user"] }
+nix = { version = "0.32", default-features = false, features = ["fs", "poll", "process", "signal", "socket", "term", "time", "uio", "user"] }
 
 [dev-dependencies]
 wait-timeout = "0.2"

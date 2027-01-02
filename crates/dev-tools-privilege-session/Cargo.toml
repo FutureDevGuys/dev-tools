@@ -8,7 +8,7 @@ publish = ["crates-io"]
 description = "Product-neutral bounded administrator lease lifecycle"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["event", "fs", "poll", "process", "signal", "term", "time", "user"] }
+nix = { version = "0.32", default-features = false, features = ["event", "fs", "poll", "process", "signal", "term", "time", "user"] }
 rustix = { version = "1", features = ["fs", "process", "event", "time"] }
 libc = "0.2"
 
